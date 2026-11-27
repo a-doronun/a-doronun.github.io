@@ -3,235 +3,288 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Мониторинг ASIC</title>
-    <!-- Подключаем Bootstrap 5.3 без скачивания файлов -->
+    <title>Fleet Monitor</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
     <style>
-        /* Минимум кастомных стилей только для удобства клика */
         .asic-header { cursor: pointer; user-select: none; }
         .asic-header:hover { background-color: rgba(255, 255, 255, 0.03); }
         .status-dot {
             width: 10px; height: 10px;
-            border-radius: 50%; display: inline-block;
+            border-radius: 50%; display: inline-block; flex-shrink: 0;
         }
     </style>
 </head>
 <body class="bg-body-tertiary">
 
-    <!-- Верхняя панель статуса системы -->
+    <!-- Верхняя панель -->
     <nav class="navbar border-bottom bg-body mb-4">
         <div class="container">
-            <span class="navbar-brand fw-semibold mb-0">ASIC Fleet Monitor</span>
-            <div class="d-flex align-items-center gap-3 small">
-                <span class="text-secondary">Брокер: <span id="mqtt-status" class="badge text-bg-warning">Демо-данные</span></span>
+            <span class="navbar-brand fw-semibold mb-0">Fleet Monitor</span>
+            <div class="d-flex align-items-center gap-2 small">
+                <span id="mqtt-status" class="badge text-bg-secondary">Не подключено</span>
+                <button id="btn-logout" class="btn btn-sm btn-outline-secondary d-none" onclick="logout()">Выйти</button>
             </div>
         </div>
     </nav>
 
     <main class="container pb-5">
 
-        <!-- ==================== ЛОКАЦИЯ 1 (ESP #1) ==================== -->
-        <section class="card shadow-sm mb-4" data-esp-id="esp_loc_1">
-            <!-- Шапка адреса -->
-            <div class="card-header py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
-                <div>
-                    <h5 class="mb-0">Локация: Дом</h5>
-                    <small class="text-secondary">Контроллер: <code>esp_loc_1</code> • Обновлено: 14:22:05</small>
-                </div>
-                <div class="d-flex align-items-center gap-2">
-                    <span class="badge text-bg-secondary">2 / 3 в сети</span>
-                    <span class="badge text-bg-primary">205.4 TH/s</span>
-                    <span class="badge text-bg-success">ESP Online</span>
-                </div>
-            </div>
-
-            <!-- Список ASIC майнеров внутри адреса -->
-            <div class="list-group list-group-flush">
-
-                <!-- ASIC 1.1: Штатная работа -->
-                <div class="list-group-item p-0" data-asic-id="192.168.1.101">
-                    <!-- Видимая сводка (клик разворачивает блок) -->
-                    <div class="asic-header p-3 d-flex flex-wrap justify-content-between align-items-center gap-2"
-                         data-bs-toggle="collapse" data-bs-target="#asic-1-1">
-                        <div class="d-flex align-items-center gap-2">
-                            <span class="status-dot bg-success"></span>
-                            <strong>Antminer S21</strong>
-                            <span class="text-secondary small">192.168.1.101</span>
-                        </div>
-                        <div class="d-flex align-items-center gap-3 small">
-                            <span>Хешрейт: <strong class="text-light">110.2 TH/s</strong></span>
-                            <span>Темп: <strong class="text-success">64°C</strong></span>
-                            <span>Кулеры: <strong>4800 RPM</strong></span>
-                            <span class="text-secondary">▼</span>
-                        </div>
-                    </div>
-
-                    <!-- Скрытая панель статистики и настроек -->
-                    <div id="asic-1-1" class="collapse border-top bg-body-secondary">
-                        <div class="p-3">
-                            <div class="row g-3 mb-3 small">
-                                <div class="col-6 col-md-3">
-                                    <div class="text-secondary">Температура плат</div>
-                                    <div>61°C / 64°C / 62°C</div>
-                                </div>
-                                <div class="col-6 col-md-3">
-                                    <div class="text-secondary">Потребление / Аптайм</div>
-                                    <div>3240 Вт • 14д 06ч</div>
-                                </div>
-                                <div class="col-12 col-md-6">
-                                    <div class="text-secondary">Текущий пул и воркер</div>
-                                    <div class="text-truncate">stratum+tcp://btc.viabtc.io:3333 (<code>box1.worker01</code>)</div>
-                                </div>
+        <!-- Форма авторизации (скрывается после входа) -->
+        <div id="auth-card" class="row justify-content-center mt-5 d-none">
+            <div class="col-12 col-md-6 col-lg-5">
+                <div class="card shadow-sm">
+                    <div class="card-header fw-semibold">Подключение к брокеру EMQX</div>
+                    <div class="card-body">
+                        <form id="auth-form">
+                            <div class="mb-3">
+                                <label class="form-label small text-secondary">Хост брокера (без wss:// и порта)</label>
+                                <input type="text" id="inp-host" class="form-control" placeholder="xxxxxxxx.ala.eu-central-1.emqxsl.com" required>
                             </div>
-                            <!-- Кнопки управления (команды пойдут в ESP) -->
-                            <div class="d-flex flex-wrap gap-2 pt-2 border-top">
-                                <button class="btn btn-sm btn-outline-warning" onclick="sendCmd('esp_loc_1', '192.168.1.101', 'reboot')">Перезагрузить</button>
-                                <button class="btn btn-sm btn-outline-secondary" onclick="sendCmd('esp_loc_1', '192.168.1.101', 'sleep')">Спящий режим</button>
-                                <div class="input-group input-group-sm" style="max-width: 260px;">
-                                    <select class="form-select" id="mode-1-1">
-                                        <option value="normal" selected>Профиль: Normal (110 TH)</option>
-                                        <option value="low">Профиль: Low Power (85 TH)</option>
-                                    </select>
-                                    <button class="btn btn-outline-primary" onclick="sendCmd('esp_loc_1', '192.168.1.101', 'set_mode')">OK</button>
-                                </div>
+                            <div class="mb-3">
+                                <label class="form-label small text-secondary">Логин (web_admin)</label>
+                                <input type="text" id="inp-user" class="form-control" placeholder="web_admin" required>
                             </div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- ASIC 1.2: Предупреждение по температуре -->
-                <div class="list-group-item p-0" data-asic-id="192.168.1.102">
-                    <div class="asic-header p-3 d-flex flex-wrap justify-content-between align-items-center gap-2"
-                         data-bs-toggle="collapse" data-bs-target="#asic-1-2">
-                        <div class="d-flex align-items-center gap-2">
-                            <span class="status-dot bg-warning"></span>
-                            <strong>Antminer S21</strong>
-                            <span class="text-secondary small">192.168.1.102</span>
-                        </div>
-                        <div class="d-flex align-items-center gap-3 small">
-                            <span>Хешрейт: <strong class="text-light">95.2 TH/s</strong></span>
-                            <span>Темп: <strong class="text-warning">81°C</strong></span>
-                            <span>Кулеры: <strong>6400 RPM</strong></span>
-                            <span class="text-secondary">▼</span>
-                        </div>
-                    </div>
-
-                    <div id="asic-1-2" class="collapse border-top bg-body-secondary">
-                        <div class="p-3">
-                            <div class="row g-3 mb-3 small">
-                                <div class="col-6 col-md-3">
-                                    <div class="text-secondary">Температура плат</div>
-                                    <div>76°C / 81°C / 78°C</div>
-                                </div>
-                                <div class="col-6 col-md-3">
-                                    <div class="text-secondary">Потребление / Аптайм</div>
-                                    <div>3410 Вт • 03д 11ч</div>
-                                </div>
-                                <div class="col-12 col-md-6">
-                                    <div class="text-secondary">Текущий пул и воркер</div>
-                                    <div class="text-truncate">stratum+tcp://btc.viabtc.io:3333 (<code>box1.worker02</code>)</div>
-                                </div>
+                            <div class="mb-3">
+                                <label class="form-label small text-secondary">Пароль</label>
+                                <input type="password" id="inp-pass" class="form-control" required>
                             </div>
-                            <div class="d-flex flex-wrap gap-2 pt-2 border-top">
-                                <button class="btn btn-sm btn-outline-warning" onclick="sendCmd('esp_loc_1', '192.168.1.102', 'reboot')">Перезагрузить</button>
-                                <button class="btn btn-sm btn-outline-secondary" onclick="sendCmd('esp_loc_1', '192.168.1.102', 'sleep')">Спящий режим</button>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- ASIC 1.3: Не отвечает -->
-                <div class="list-group-item p-0" data-asic-id="192.168.1.103">
-                    <div class="asic-header p-3 d-flex flex-wrap justify-content-between align-items-center gap-2"
-                         data-bs-toggle="collapse" data-bs-target="#asic-1-3">
-                        <div class="d-flex align-items-center gap-2">
-                            <span class="status-dot bg-danger"></span>
-                            <strong class="text-secondary">Antminer S21</strong>
-                            <span class="text-secondary small">192.168.1.103</span>
-                        </div>
-                        <div class="d-flex align-items-center gap-3 small">
-                            <span class="badge text-bg-danger">Нет ответа от API</span>
-                            <span class="text-secondary">▼</span>
-                        </div>
-                    </div>
-
-                    <div id="asic-1-3" class="collapse border-top bg-body-secondary">
-                        <div class="p-3 small">
-                            <p class="text-secondary mb-2">Устройство не отвечает на локальный опрос ESP8266 по порту 4028 более 3 минут.</p>
-                            <button class="btn btn-sm btn-outline-danger" onclick="sendCmd('esp_loc_1', '192.168.1.103', 'hard_reset')">Сброс питания (Реле)</button>
-                        </div>
-                    </div>
-                </div>
-
-            </div>
-        </section>
-
-        <!-- ==================== ЛОКАЦИЯ 2 (ESP #2) ==================== -->
-        <section class="card shadow-sm mb-4" data-esp-id="esp_loc_2">
-            <div class="card-header py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
-                <div>
-                    <h5 class="mb-0">Локация: Дача</h5>
-                    <small class="text-secondary">Контроллер: <code>esp_loc_2</code> • Обновлено: 14:21:58</small>
-                </div>
-                <div class="d-flex align-items-center gap-2">
-                    <span class="badge text-bg-secondary">1 / 1 в сети</span>
-                    <span class="badge text-bg-primary">140.0 TH/s</span>
-                    <span class="badge text-bg-success">ESP Online</span>
-                </div>
-            </div>
-
-            <div class="list-group list-group-flush">
-                <div class="list-group-item p-0" data-asic-id="192.168.0.50">
-                    <div class="asic-header p-3 d-flex flex-wrap justify-content-between align-items-center gap-2"
-                         data-bs-toggle="collapse" data-bs-target="#asic-2-1">
-                        <div class="d-flex align-items-center gap-2">
-                            <span class="status-dot bg-success"></span>
-                            <strong>Antminer T21</strong>
-                            <span class="text-secondary small">192.168.0.50</span>
-                        </div>
-                        <div class="d-flex align-items-center gap-3 small">
-                            <span>Хешрейт: <strong class="text-light">140.0 TH/s</strong></span>
-                            <span>Темп: <strong class="text-success">59°C</strong></span>
-                            <span>Кулеры: <strong>4200 RPM</strong></span>
-                            <span class="text-secondary">▼</span>
-                        </div>
-                    </div>
-
-                    <div id="asic-2-1" class="collapse border-top bg-body-secondary">
-                        <div class="p-3">
-                            <div class="row g-3 mb-3 small">
-                                <div class="col-6 col-md-3">
-                                    <div class="text-secondary">Температура плат</div>
-                                    <div>57°C / 59°C / 58°C</div>
-                                </div>
-                                <div class="col-6 col-md-3">
-                                    <div class="text-secondary">Потребление / Аптайм</div>
-                                    <div>3010 Вт • 29д 18ч</div>
-                                </div>
-                                <div class="col-12 col-md-6">
-                                    <div class="text-secondary">Текущий пул и воркер</div>
-                                    <div class="text-truncate">stratum+tcp://btc.f2pool.com:1314 (<code>sklad.xp01</code>)</div>
-                                </div>
-                            </div>
-                            <div class="d-flex flex-wrap gap-2 pt-2 border-top">
-                                <button class="btn btn-sm btn-outline-warning" onclick="sendCmd('esp_loc_2', '192.168.0.50', 'reboot')">Перезагрузить</button>
-                                <button class="btn btn-sm btn-outline-secondary" onclick="sendCmd('esp_loc_2', '192.168.0.50', 'sleep')">Спящий режим</button>
-                            </div>
-                        </div>
+                            <div id="auth-error" class="alert alert-danger py-2 small d-none"></div>
+                            <button type="submit" class="btn btn-primary w-100">Подключиться</button>
+                        </form>
+                        <div class="form-text mt-2">Данные сохраняются только в localStorage вашего браузера.</div>
                     </div>
                 </div>
             </div>
-        </section>
+        </div>
+
+        <!-- Заглушка ожидания пакетов после успешного подключения -->
+        <div id="waiting-msg" class="text-center text-secondary py-5 d-none">
+            Подключено к брокеру. Ожидание телеметрии от контроллеров (<code>fleet/+/telemetry</code>)...
+        </div>
+
+        <!-- Контейнер, куда JS динамически добавляет карточки локаций -->
+        <div id="locations-container"></div>
 
     </main>
 
-    <!-- Bootstrap JS (нужен для работы сворачивания/разворачивания блоков) -->
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+    <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
     <script>
-        // Заглушка для проверки кнопок управления до подключения MQTT
+        const STORAGE_KEY = 'emqx_fleet_creds';
+        let client = null;
+
+        // Экранирование строк из JSON
+        function esc(str) {
+            return String(str ?? '').replace(/[&<>"']/g, m => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            }[m]));
+        }
+
+        // Форматирование секунд аптайма в "4д 22ч 19м"
+        function formatUptime(sec) {
+            if (!sec || sec < 0) return '0м';
+            const d = Math.floor(sec / 86400);
+            const h = Math.floor((sec % 86400) / 3600);
+            const m = Math.floor((sec % 3600) / 60);
+            return (d > 0 ? `${d}д ` : '') + `${h}ч ${m}м`;
+        }
+
+        function setStatus(text, badgeClass) {
+            const el = document.getElementById('mqtt-status');
+            el.textContent = text;
+            el.className = `badge ${badgeClass}`;
+        }
+
+        // Отрисовка или обновление карточки одной локации (одной ESP)
+        function renderLocation(data) {
+            if (!data || !data.esp_id) return;
+            document.getElementById('waiting-msg').classList.add('d-none');
+
+            const container = document.getElementById('locations-container');
+            const sectionId = `loc-${data.esp_id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+            let section = document.getElementById(sectionId);
+
+            // Запоминаем развёрнутые блоки асиков, чтобы обновление каждые 15с их не схлопывало
+            const openCollapses = new Set();
+            if (section) {
+                section.querySelectorAll('.collapse.show').forEach(el => openCollapses.add(el.id));
+            } else {
+                section = document.createElement('section');
+                section.id = sectionId;
+                section.className = 'card shadow-sm mb-4';
+                container.appendChild(section);
+            }
+
+            const miners = Array.isArray(data.miners) ? data.miners : [];
+            const onlineCount = miners.filter(m => m.online).length;
+            const nowTime = new Date().toLocaleTimeString('ru-RU');
+            const heapKb = data.free_heap ? (data.free_heap / 1024).toFixed(1) + ' KB' : '';
+
+            let minersHtml = '';
+            miners.forEach((m, idx) => {
+                const collapseId = `${sectionId}-m-${idx}`;
+                const boards = Array.isArray(m.boards) ? m.boards : [];
+                const maxTemp = boards.length ? Math.max(...boards.map(b => Number(b.t) || 0)) : 0;
+
+                let dotClass = 'bg-success';
+                let tempClass = 'text-success';
+                if (!m.online) {
+                    dotClass = 'bg-danger';
+                } else if (maxTemp >= 85) {
+                    dotClass = 'bg-danger';
+                    tempClass = 'text-danger';
+                } else if (maxTemp >= 75) {
+                    dotClass = 'bg-warning';
+                    tempClass = 'text-warning';
+                }
+
+                const boardsDetail = boards.length
+                    ? boards.map((b, i) => `Плата ${i + 1}: <strong>${esc(b.h)}</strong> ${esc(m.unit)} (${esc(b.t)}°C)`).join(' &nbsp;•&nbsp; ')
+                    : 'Нет данных по платам';
+
+                const summaryRight = m.online
+                    ? `<span>Хешрейт: <strong class="text-light">${esc(m.hashrate)} ${esc(m.unit)}</strong></span>
+                       <span>Макс. темп: <strong class="${tempClass}">${maxTemp}°C</strong></span>`
+                    : `<span class="badge text-bg-danger">Офлайн</span>`;
+
+                const isOpen = openCollapses.has(collapseId) ? 'show' : '';
+
+                minersHtml += `
+                <div class="list-group-item p-0">
+                    <div class="asic-header p-3 d-flex flex-wrap justify-content-between align-items-center gap-2"
+                         data-bs-toggle="collapse" data-bs-target="#${collapseId}">
+                        <div class="d-flex align-items-center gap-2">
+                            <span class="status-dot ${dotClass}"></span>
+                            <strong>${esc(m.model)}</strong>
+                            <span class="text-secondary small">${esc(m.ip)}</span>
+                        </div>
+                        <div class="d-flex align-items-center gap-3 small">
+                            ${summaryRight}
+                            <span class="text-secondary">▼</span>
+                        </div>
+                    </div>
+                    <div id="${collapseId}" class="collapse ${isOpen} border-top bg-body-secondary">
+                        <div class="p-3 small">
+                            <div class="row g-2 mb-3">
+                                <div class="col-12 col-md-8">
+                                    <div class="text-secondary">Состояние хэш-плат</div>
+                                    <div>${boardsDetail}</div>
+                                </div>
+                                <div class="col-12 col-md-4">
+                                    <div class="text-secondary">Аптайм</div>
+                                    <div>${formatUptime(m.uptime)}</div>
+                                </div>
+                            </div>
+                            <div class="d-flex flex-wrap gap-2 pt-2 border-top">
+                                <button class="btn btn-sm btn-outline-warning"
+                                    onclick="sendCmd('${esc(data.esp_id)}', '${esc(m.ip)}', 'reboot')">
+                                    Перезагрузить ASIC
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>`;
+            });
+
+            section.innerHTML = `
+                <div class="card-header py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
+                    <div>
+                        <h5 class="mb-0">Адрес: ${esc(data.location || data.esp_id)}</h5>
+                        <small class="text-secondary">Контроллер: <code>${esc(data.esp_id)}</code> • Пакет: ${nowTime} ${heapKb ? `• RAM: ${heapKb}` : ''}</small>
+                    </div>
+                    <div class="d-flex align-items-center gap-2">
+                        <span class="badge text-bg-secondary">${onlineCount} / ${miners.length} в сети</span>
+                        <span class="badge text-bg-success">ESP Online</span>
+                    </div>
+                </div>
+                <div class="list-group list-group-flush">${minersHtml}</div>
+            `;
+        }
+
+        // Отправка команды в топик fleet/<esp_id>/cmd
         function sendCmd(espId, asicIp, action) {
-            console.log(`Команда в топик mining/${espId}/cmd:`, { ip: asicIp, cmd: action });
-            alert(`Тест: команда "${action}" для ${asicIp} (контроллер ${espId})`);
+            if (!client || !client.connected) return;
+            if (!confirm(`Отправить команду "${action}" на ${asicIp} (${espId})?`)) return;
+
+            const topic = `fleet/${espId}/cmd`;
+            const payload = JSON.stringify({ ip: asicIp, cmd: action });
+            client.publish(topic, payload, { qos: 1 }, (err) => {
+                if (err) alert('Ошибка отправки: ' + err.message);
+            });
+        }
+
+        function connectBroker(creds) {
+            const errBox = document.getElementById('auth-error');
+            errBox.classList.add('d-none');
+            setStatus('Подключение...', 'text-bg-warning');
+
+            const url = `wss://${creds.host.trim()}:8084/mqtt`;
+            client = mqtt.connect(url, {
+                username: creds.user.trim(),
+                password: creds.pass,
+                clientId: 'web_' + Math.random().toString(16).slice(2, 10),
+                clean: true,
+                reconnectPeriod: 5000
+            });
+
+            client.on('connect', () => {
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(creds));
+                document.getElementById('auth-card').classList.add('d-none');
+                document.getElementById('btn-logout').classList.remove('d-none');
+                if (!document.getElementById('locations-container').children.length) {
+                    document.getElementById('waiting-msg').classList.remove('d-none');
+                }
+                setStatus('EMQX Online', 'text-bg-success');
+                client.subscribe('fleet/+/telemetry');
+            });
+
+            client.on('message', (topic, message) => {
+                try {
+                    const data = JSON.parse(message.toString());
+                    renderLocation(data);
+                } catch (e) {
+                    console.error('Ошибка парсинга JSON:', e);
+                }
+            });
+
+            client.on('error', (err) => {
+                setStatus('Ошибка доступа', 'text-bg-danger');
+                errBox.textContent = 'Ошибка подключения: ' + err.message;
+                errBox.classList.remove('d-none');
+                client.end(true);
+                document.getElementById('auth-card').classList.remove('d-none');
+            });
+
+            client.on('offline', () => {
+                setStatus('Переподключение...', 'text-bg-warning');
+            });
+        }
+
+        function logout() {
+            if (client) client.end(true);
+            localStorage.removeItem(STORAGE_KEY);
+            location.reload();
+        }
+
+        document.getElementById('auth-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            connectBroker({
+                host: document.getElementById('inp-host').value,
+                user: document.getElementById('inp-user').value,
+                pass: document.getElementById('inp-pass').value
+            });
+        });
+
+        // Автоподключение, если ключи уже сохранены в браузере
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) {
+            try {
+                connectBroker(JSON.parse(saved));
+            } catch {
+                document.getElementById('auth-card').classList.remove('d-none');
+            }
+        } else {
+            document.getElementById('auth-card').classList.remove('d-none');
         }
     </script>
 </body>
