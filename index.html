@@ -118,7 +118,14 @@
             const miners = Array.isArray(data.miners) ? data.miners : [];
             const onlineCount = miners.filter(m => m.online).length;
             const nowTime = new Date().toLocaleTimeString('ru-RU');
-            const heapKb = data.free_heap ? (data.free_heap / 1024).toFixed(1) + ' KB' : '';
+
+            // Цвет бейджа количества устройств в сети
+            let onlineBadgeClass = 'text-bg-danger';
+            if (miners.length > 0 && onlineCount === miners.length) {
+                onlineBadgeClass = 'text-bg-success';
+            } else if (onlineCount > 0) {
+                onlineBadgeClass = 'text-bg-warning';
+            }
 
             let minersHtml = '';
             miners.forEach((m, idx) => {
@@ -138,9 +145,10 @@
                     tempClass = 'text-warning';
                 }
 
+                // Каждая плата выводится на новой строке
                 const boardsDetail = boards.length
-                    ? boards.map((b, i) => `Плата ${i + 1}: <strong>${esc(b.h)}</strong> ${esc(m.unit)} (${esc(b.t)}°C)`).join(' &nbsp;•&nbsp; ')
-                    : 'Нет данных по платам';
+                    ? boards.map((b, i) => `<div>Плата ${i + 1}: <strong>${esc(b.h)}</strong> ${esc(m.unit)} (${esc(b.t)}°C)</div>`).join('')
+                    : '<div>Нет данных по платам</div>';
 
                 const summaryRight = m.online
                     ? `<span>Хешрейт: <strong class="text-light">${esc(m.hashrate)} ${esc(m.unit)}</strong></span>
@@ -167,11 +175,11 @@
                         <div class="p-3 small">
                             <div class="row g-2 mb-3">
                                 <div class="col-12 col-md-8">
-                                    <div class="text-secondary">Состояние хэш-плат</div>
-                                    <div>${boardsDetail}</div>
+                                    <div class="text-secondary mb-1">Состояние хэш-плат</div>
+                                    ${boardsDetail}
                                 </div>
                                 <div class="col-12 col-md-4">
-                                    <div class="text-secondary">Аптайм</div>
+                                    <div class="text-secondary mb-1">Аптайм</div>
                                     <div>${formatUptime(m.uptime)}</div>
                                 </div>
                             </div>
@@ -190,10 +198,10 @@
                 <div class="card-header py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
                     <div>
                         <h5 class="mb-0">Адрес: ${esc(data.location || data.esp_id)}</h5>
-                        <small class="text-secondary">Контроллер: <code>${esc(data.esp_id)}</code> • Пакет: ${nowTime} ${heapKb ? `• RAM: ${heapKb}` : ''}</small>
+                        <small class="text-secondary">Контроллер: <code>${esc(data.esp_id)}</code> • Пакет: ${nowTime}</small>
                     </div>
                     <div class="d-flex align-items-center gap-2">
-                        <span class="badge text-bg-secondary">${onlineCount} / ${miners.length} в сети</span>
+                        <span class="badge ${onlineBadgeClass}">${onlineCount} / ${miners.length} в сети</span>
                         <span class="badge text-bg-success">ESP Online</span>
                     </div>
                 </div>
