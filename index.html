@@ -71,7 +71,11 @@
     <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
     <script>
         const STORAGE_KEY = 'emqx_fleet_creds';
+        const STALE_TIMEOUT_MS = 45000; // 45 сек без новых пакетов = контроллер завис/офлайн
         let client = null;
+
+        // Хранилище состояния по каждому esp_id: { telemetry, lwtOnline, lastSeen, packetTime }
+        const fleetState = {};
 
         function esc(str) {
             return String(str ?? '').replace(/[&<>"']/g, m => ({
@@ -93,12 +97,15 @@
             el.className = `badge ${badgeClass}`;
         }
 
-        function renderLocation(data) {
-            if (!data || !data.esp_id) return;
+        function renderLocation(espId) {
+            const state = fleetState[espId];
+            if (!state || !state.telemetry) return;
+
+            const data = state.telemetry;
             document.getElementById('waiting-msg').classList.add('d-none');
 
             const container = document.getElementById('locations-container');
-            const sectionId = `loc-${data.esp_id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+            const sectionId = `loc-${espId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
             let section = document.getElementById(sectionId);
 
             const openCollapses = new Set();
@@ -111,14 +118,27 @@
                 container.appendChild(section);
             }
 
+            // Контроллер считается онлайн, только если LWT != 'offline' И свежий пакет был < 45с назад
+            const isStale = (Date.now() - state.lastSeen) > STALE_TIMEOUT_MS;
+            const isEspOnline = (state.lwtOnline !== false) && !isStale;
+
+            const espBadge = isEspOnline
+                ? `<span class="badge text-bg-success">ESP Online</span>`
+                : `<span class="badge text-bg-danger">ESP Offline</span>`;
+
+            const staleWarning = !isEspOnline
+                ? `<div class="alert alert-danger rounded-0 mb-0 py-2 px-3 small border-0 border-bottom">
+                     Связь с контроллером потеряна. Отображаются последние сохранённые данные.
+                   </div>`
+                : '';
+
             const miners = Array.isArray(data.miners) ? data.miners : [];
-            const onlineCount = miners.filter(m => m.online).length;
-            const nowTime = new Date().toLocaleTimeString('ru-RU');
+            const onlineCount = isEspOnline ? miners.filter(m => m.online).length : 0;
 
             let onlineBadgeClass = 'text-bg-danger';
-            if (miners.length > 0 && onlineCount === miners.length) {
+            if (isEspOnline && miners.length > 0 && onlineCount === miners.length) {
                 onlineBadgeClass = 'text-bg-success';
-            } else if (onlineCount > 0) {
+            } else if (isEspOnline && onlineCount > 0) {
                 onlineBadgeClass = 'text-bg-warning';
             }
 
@@ -129,10 +149,11 @@
                 const pools = Array.isArray(m.pools) ? m.pools : [];
                 const maxTemp = boards.length ? Math.max(...boards.map(b => Number(b.t) || 0)) : 0;
                 const hasWarn = Boolean(m.warn && m.warn.trim().length > 0);
+                const minerOnline = isEspOnline && m.online;
 
                 let dotClass = 'bg-success';
                 let tempClass = 'text-success';
-                if (!m.online || hasWarn) {
+                if (!minerOnline || hasWarn) {
                     dotClass = 'bg-danger';
                 } else if (maxTemp >= 85) {
                     dotClass = 'bg-danger';
@@ -146,7 +167,6 @@
                     ? boards.map((b, i) => `<div>Плата ${i + 1}: <strong>${esc(b.h)}</strong> ${esc(m.unit)} (${esc(b.t)}°C)</div>`).join('')
                     : '<div>Нет данных по платам</div>';
 
-                // Список всех 3 пулов со статистикой шар напротив каждого
                 const poolsDetail = pools.length
                     ? pools.map(p => {
                         const isAlive = p.st === 'Alive';
@@ -166,23 +186,29 @@
                     }).join('')
                     : '<div>Нет данных о пулах</div>';
 
-                const warnBadge = hasWarn ? `<span class="badge text-bg-danger">Warning</span>` : '';
-                const poolBadge = m.pool_alert ? `<span class="badge text-bg-warning">Резервный пул</span>` : '';
+                const warnBadge = (isEspOnline && hasWarn) ? `<span class="badge text-bg-danger">Warning</span>` : '';
+                const poolBadge = (isEspOnline && m.pool_alert) ? `<span class="badge text-bg-warning">Резервный пул</span>` : '';
 
-                const summaryRight = m.online
-                    ? `${warnBadge}${poolBadge}
+                let summaryRight = '';
+                if (!isEspOnline) {
+                    summaryRight = `<span class="badge text-bg-secondary">Нет связи с ESP</span>`;
+                } else if (m.online) {
+                    summaryRight = `${warnBadge}${poolBadge}
                        <span>Хешрейт: <strong class="text-light">${esc(m.hashrate)} ${esc(m.unit)}</strong></span>
-                       <span>Макс. темп: <strong class="${tempClass}">${maxTemp}°C</strong></span>`
-                    : `<span class="badge text-bg-danger">Офлайн</span>`;
+                       <span>Макс. темп: <strong class="${tempClass}">${maxTemp}°C</strong></span>`;
+                } else {
+                    summaryRight = `<span class="badge text-bg-danger">Офлайн</span>`;
+                }
 
                 const warnBlock = hasWarn
                     ? `<div class="alert alert-danger py-2 px-3 mb-3 small"><strong>Warning:</strong> ${esc(m.warn)}</div>`
                     : '';
 
                 const isOpen = openCollapses.has(collapseId) ? 'show' : '';
+                const disableAttr = isEspOnline ? '' : 'disabled';
 
                 minersHtml += `
-                <div class="list-group-item p-0">
+                <div class="list-group-item p-0 ${isEspOnline ? '' : 'opacity-75'}">
                     <div class="asic-header p-3 d-flex flex-wrap justify-content-between align-items-center gap-2"
                          data-bs-toggle="collapse" data-bs-target="#${collapseId}">
                         <div class="d-flex align-items-center gap-2">
@@ -198,7 +224,6 @@
                     <div id="${collapseId}" class="collapse ${isOpen} border-top bg-body-secondary">
                         <div class="p-3 small">
                             ${warnBlock}
-                            <!-- Верхняя строка: Воркер слева, Аптайм справа -->
                             <div class="row g-2 mb-3 pb-2 border-bottom border-secondary-subtle">
                                 <div class="col-12 col-lg-4">
                                     <span class="text-secondary">Воркер:</span> <code>${esc(m.worker || '—')}</code>
@@ -207,7 +232,6 @@
                                     <span class="text-secondary">Аптайм:</span> <strong>${formatUptime(m.uptime)}</strong>
                                 </div>
                             </div>
-                            <!-- Основная сетка: Состояние плат слева, Пулы и шары справа -->
                             <div class="row g-3 mb-3">
                                 <div class="col-12 col-lg-4">
                                     <div class="text-secondary mb-1">Состояние хэш-плат</div>
@@ -219,8 +243,8 @@
                                 </div>
                             </div>
                             <div class="d-flex flex-wrap gap-2 pt-2 border-top">
-                                <button class="btn btn-sm btn-outline-warning"
-                                    onclick="sendCmd('${esc(data.esp_id)}', '${esc(m.ip)}', 'reboot')">
+                                <button class="btn btn-sm btn-outline-warning" ${disableAttr}
+                                    onclick="sendCmd('${esc(espId)}', '${esc(m.ip)}', 'reboot')">
                                     Перезагрузить ASIC
                                 </button>
                             </div>
@@ -232,14 +256,15 @@
             section.innerHTML = `
                 <div class="card-header py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
                     <div>
-                        <h5 class="mb-0">Адрес: ${esc(data.location || data.esp_id)}</h5>
-                        <small class="text-secondary">Контроллер: <code>${esc(data.esp_id)}</code> • Пакет: ${nowTime}</small>
+                        <h5 class="mb-0">Адрес: ${esc(data.location || espId)}</h5>
+                        <small class="text-secondary">Контроллер: <code>${esc(espId)}</code> • Пакет: ${state.packetTime}</small>
                     </div>
                     <div class="d-flex align-items-center gap-2">
                         <span class="badge ${onlineBadgeClass}">${onlineCount} / ${miners.length} в сети</span>
-                        <span class="badge text-bg-success">ESP Online</span>
+                        ${espBadge}
                     </div>
                 </div>
+                ${staleWarning}
                 <div class="list-group list-group-flush">${minersHtml}</div>
             `;
         }
@@ -277,15 +302,36 @@
                     document.getElementById('waiting-msg').classList.remove('d-none');
                 }
                 setStatus('EMQX Online', 'text-bg-success');
-                client.subscribe('fleet/+/telemetry');
+                client.subscribe(['fleet/+/telemetry', 'fleet/+/status']);
             });
 
             client.on('message', (topic, message) => {
-                try {
-                    const data = JSON.parse(message.toString());
-                    renderLocation(data);
-                } catch (e) {
-                    console.error('Ошибка парсинга JSON:', e);
+                const parts = topic.split('/');
+                if (parts.length !== 3) return;
+                const espId = parts[1];
+                const type = parts[2];
+
+                if (!fleetState[espId]) {
+                    fleetState[espId] = { telemetry: null, lwtOnline: true, lastSeen: 0, packetTime: '—' };
+                }
+
+                if (type === 'status') {
+                    const statusStr = message.toString().trim();
+                    fleetState[espId].lwtOnline = (statusStr === 'online');
+                    if (statusStr === 'online') {
+                        fleetState[espId].lastSeen = Date.now();
+                    }
+                    renderLocation(espId);
+                } else if (type === 'telemetry') {
+                    try {
+                        const data = JSON.parse(message.toString());
+                        fleetState[espId].telemetry = data;
+                        fleetState[espId].lastSeen = Date.now();
+                        fleetState[espId].packetTime = new Date().toLocaleTimeString('ru-RU');
+                        renderLocation(espId);
+                    } catch (e) {
+                        console.error('Ошибка парсинга JSON:', e);
+                    }
                 }
             });
 
@@ -301,6 +347,16 @@
                 setStatus('Переподключение...', 'text-bg-warning');
             });
         }
+
+        // Фоновая проверка каждые 5 секунд: не завис ли какой-нибудь контроллер
+        setInterval(() => {
+            Object.keys(fleetState).forEach(espId => {
+                const st = fleetState[espId];
+                if (st.telemetry && (Date.now() - st.lastSeen) > STALE_TIMEOUT_MS) {
+                    renderLocation(espId);
+                }
+            });
+        }, 5000);
 
         function logout() {
             if (client) client.end(true);
