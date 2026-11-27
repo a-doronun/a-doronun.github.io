@@ -12,6 +12,10 @@
             width: 10px; height: 10px;
             border-radius: 50%; display: inline-block; flex-shrink: 0;
         }
+        .pool-dot {
+            width: 8px; height: 8px;
+            border-radius: 50%; display: inline-block; flex-shrink: 0;
+        }
     </style>
 </head>
 <body class="bg-body-tertiary">
@@ -122,6 +126,7 @@
             miners.forEach((m, idx) => {
                 const collapseId = `${sectionId}-m-${idx}`;
                 const boards = Array.isArray(m.boards) ? m.boards : [];
+                const pools = Array.isArray(m.pools) ? m.pools : [];
                 const maxTemp = boards.length ? Math.max(...boards.map(b => Number(b.t) || 0)) : 0;
                 const hasWarn = Boolean(m.warn && m.warn.trim().length > 0);
 
@@ -141,15 +146,28 @@
                     ? boards.map((b, i) => `<div>Плата ${i + 1}: <strong>${esc(b.h)}</strong> ${esc(m.unit)} (${esc(b.t)}°C)</div>`).join('')
                     : '<div>Нет данных по платам</div>';
 
-                // Расчёт процента отклонённых шар
-                const acc = Number(m.acc) || 0;
-                const rej = Number(m.rej) || 0;
-                const totalShares = acc + rej;
-                const rejPct = totalShares > 0 ? ((rej / totalShares) * 100).toFixed(2) : '0.00';
+                // Список всех 3 пулов со статистикой шар напротив каждого
+                const poolsDetail = pools.length
+                    ? pools.map(p => {
+                        const isAlive = p.st === 'Alive';
+                        const pDot = isAlive ? 'bg-success' : 'bg-danger';
+                        const acc = Number(p.acc) || 0;
+                        const rej = Number(p.rej) || 0;
+                        return `
+                        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-1">
+                            <div class="d-flex align-items-center gap-2 text-truncate" style="max-width: 100%;" title="${esc(p.url)} (${esc(p.st)})">
+                                <span class="pool-dot ${pDot}"></span>
+                                <span class="text-truncate">${esc(p.url || '—')}</span>
+                            </div>
+                            <div class="text-nowrap">
+                                Принято: <strong class="text-success">${acc}</strong> Отклонено: <strong class="${rej > 0 ? 'text-warning' : ''}">${rej}</strong>
+                            </div>
+                        </div>`;
+                    }).join('')
+                    : '<div>Нет данных о пулах</div>';
 
-                // Бейджи в свёрнутой строке
                 const warnBadge = hasWarn ? `<span class="badge text-bg-danger">Warning</span>` : '';
-                const poolBadge = m.pool_alert ? `<span class="badge text-bg-warning">Пул 1 Dead</span>` : '';
+                const poolBadge = m.pool_alert ? `<span class="badge text-bg-warning">Резервный пул</span>` : '';
 
                 const summaryRight = m.online
                     ? `${warnBadge}${poolBadge}
@@ -180,21 +198,24 @@
                     <div id="${collapseId}" class="collapse ${isOpen} border-top bg-body-secondary">
                         <div class="p-3 small">
                             ${warnBlock}
+                            <!-- Верхняя строка: Воркер слева, Аптайм справа -->
+                            <div class="row g-2 mb-3 pb-2 border-bottom border-secondary-subtle">
+                                <div class="col-12 col-lg-4">
+                                    <span class="text-secondary">Воркер:</span> <code>${esc(m.worker || '—')}</code>
+                                </div>
+                                <div class="col-12 col-lg-8">
+                                    <span class="text-secondary">Аптайм:</span> <strong>${formatUptime(m.uptime)}</strong>
+                                </div>
+                            </div>
+                            <!-- Основная сетка: Состояние плат слева, Пулы и шары справа -->
                             <div class="row g-3 mb-3">
-                                <div class="col-12 col-md-4">
+                                <div class="col-12 col-lg-4">
                                     <div class="text-secondary mb-1">Состояние хэш-плат</div>
                                     ${boardsDetail}
                                 </div>
-                                <div class="col-12 col-md-5">
-                                    <div class="text-secondary mb-1">Активный пул и воркер</div>
-                                    <div class="text-truncate" title="${esc(m.pool)}">${esc(m.pool || '—')}</div>
-                                    <div>Воркер: <code>${esc(m.worker || '—')}</code></div>
-                                </div>
-                                <div class="col-12 col-md-3">
-                                    <div class="text-secondary mb-1">Шары и аптайм</div>
-                                    <div>Принято: <strong class="text-success">${acc}</strong></div>
-                                    <div>Отклонено: <strong class="${rej > 0 ? 'text-warning' : ''}">${rej}</strong> (${rejPct}%)</div>
-                                    <div>Аптайм: ${formatUptime(m.uptime)}</div>
+                                <div class="col-12 col-lg-8">
+                                    <div class="text-secondary mb-1">Пулы</div>
+                                    ${poolsDetail}
                                 </div>
                             </div>
                             <div class="d-flex flex-wrap gap-2 pt-2 border-top">
