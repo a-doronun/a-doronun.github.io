@@ -16,7 +16,6 @@
 </head>
 <body class="bg-body-tertiary">
 
-    <!-- Верхняя панель -->
     <nav class="navbar border-bottom bg-body mb-4">
         <div class="container">
             <span class="navbar-brand fw-semibold mb-0">Мониторинг ASIC</span>
@@ -29,7 +28,6 @@
 
     <main class="container pb-5">
 
-        <!-- Форма авторизации (скрывается после входа) -->
         <div id="auth-card" class="row justify-content-center mt-5 d-none">
             <div class="col-12 col-md-6 col-lg-5">
                 <div class="card shadow-sm">
@@ -57,12 +55,10 @@
             </div>
         </div>
 
-        <!-- Заглушка ожидания пакетов после успешного подключения -->
         <div id="waiting-msg" class="text-center text-secondary py-5 d-none">
             Подключено к брокеру. Ожидание телеметрии от контроллеров (<code>fleet/+/telemetry</code>)...
         </div>
 
-        <!-- Контейнер, куда JS динамически добавляет карточки локаций -->
         <div id="locations-container"></div>
 
     </main>
@@ -73,14 +69,12 @@
         const STORAGE_KEY = 'emqx_fleet_creds';
         let client = null;
 
-        // Экранирование строк из JSON
         function esc(str) {
             return String(str ?? '').replace(/[&<>"']/g, m => ({
                 '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
             }[m]));
         }
 
-        // Форматирование секунд аптайма в "4д 22ч 19м"
         function formatUptime(sec) {
             if (!sec || sec < 0) return '0м';
             const d = Math.floor(sec / 86400);
@@ -95,7 +89,6 @@
             el.className = `badge ${badgeClass}`;
         }
 
-        // Отрисовка или обновление карточки одной локации (одной ESP)
         function renderLocation(data) {
             if (!data || !data.esp_id) return;
             document.getElementById('waiting-msg').classList.add('d-none');
@@ -104,7 +97,6 @@
             const sectionId = `loc-${data.esp_id.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
             let section = document.getElementById(sectionId);
 
-            // Запоминаем развёрнутые блоки асиков, чтобы обновление каждые 15с их не схлопывало
             const openCollapses = new Set();
             if (section) {
                 section.querySelectorAll('.collapse.show').forEach(el => openCollapses.add(el.id));
@@ -119,7 +111,6 @@
             const onlineCount = miners.filter(m => m.online).length;
             const nowTime = new Date().toLocaleTimeString('ru-RU');
 
-            // Цвет бейджа количества устройств в сети
             let onlineBadgeClass = 'text-bg-danger';
             if (miners.length > 0 && onlineCount === miners.length) {
                 onlineBadgeClass = 'text-bg-success';
@@ -132,28 +123,43 @@
                 const collapseId = `${sectionId}-m-${idx}`;
                 const boards = Array.isArray(m.boards) ? m.boards : [];
                 const maxTemp = boards.length ? Math.max(...boards.map(b => Number(b.t) || 0)) : 0;
+                const hasWarn = Boolean(m.warn && m.warn.trim().length > 0);
 
                 let dotClass = 'bg-success';
                 let tempClass = 'text-success';
-                if (!m.online) {
+                if (!m.online || hasWarn) {
                     dotClass = 'bg-danger';
                 } else if (maxTemp >= 85) {
                     dotClass = 'bg-danger';
                     tempClass = 'text-danger';
-                } else if (maxTemp >= 75) {
+                } else if (maxTemp >= 75 || m.pool_alert) {
                     dotClass = 'bg-warning';
-                    tempClass = 'text-warning';
+                    if (maxTemp >= 75) tempClass = 'text-warning';
                 }
 
-                // Каждая плата выводится на новой строке
                 const boardsDetail = boards.length
                     ? boards.map((b, i) => `<div>Плата ${i + 1}: <strong>${esc(b.h)}</strong> ${esc(m.unit)} (${esc(b.t)}°C)</div>`).join('')
                     : '<div>Нет данных по платам</div>';
 
+                // Расчёт процента отклонённых шар
+                const acc = Number(m.acc) || 0;
+                const rej = Number(m.rej) || 0;
+                const totalShares = acc + rej;
+                const rejPct = totalShares > 0 ? ((rej / totalShares) * 100).toFixed(2) : '0.00';
+
+                // Бейджи в свёрнутой строке
+                const warnBadge = hasWarn ? `<span class="badge text-bg-danger">Warning</span>` : '';
+                const poolBadge = m.pool_alert ? `<span class="badge text-bg-warning">Пул 1 Dead</span>` : '';
+
                 const summaryRight = m.online
-                    ? `<span>Хешрейт: <strong class="text-light">${esc(m.hashrate)} ${esc(m.unit)}</strong></span>
+                    ? `${warnBadge}${poolBadge}
+                       <span>Хешрейт: <strong class="text-light">${esc(m.hashrate)} ${esc(m.unit)}</strong></span>
                        <span>Макс. темп: <strong class="${tempClass}">${maxTemp}°C</strong></span>`
                     : `<span class="badge text-bg-danger">Офлайн</span>`;
+
+                const warnBlock = hasWarn
+                    ? `<div class="alert alert-danger py-2 px-3 mb-3 small"><strong>Warning:</strong> ${esc(m.warn)}</div>`
+                    : '';
 
                 const isOpen = openCollapses.has(collapseId) ? 'show' : '';
 
@@ -166,21 +172,29 @@
                             <strong>${esc(m.model)}</strong>
                             <span class="text-secondary small">${esc(m.ip)}</span>
                         </div>
-                        <div class="d-flex align-items-center gap-3 small">
+                        <div class="d-flex flex-wrap align-items-center gap-3 small">
                             ${summaryRight}
                             <span class="text-secondary">▼</span>
                         </div>
                     </div>
                     <div id="${collapseId}" class="collapse ${isOpen} border-top bg-body-secondary">
                         <div class="p-3 small">
-                            <div class="row g-2 mb-3">
-                                <div class="col-12 col-md-8">
+                            ${warnBlock}
+                            <div class="row g-3 mb-3">
+                                <div class="col-12 col-md-4">
                                     <div class="text-secondary mb-1">Состояние хэш-плат</div>
                                     ${boardsDetail}
                                 </div>
-                                <div class="col-12 col-md-4">
-                                    <div class="text-secondary mb-1">Аптайм</div>
-                                    <div>${formatUptime(m.uptime)}</div>
+                                <div class="col-12 col-md-5">
+                                    <div class="text-secondary mb-1">Активный пул и воркер</div>
+                                    <div class="text-truncate" title="${esc(m.pool)}">${esc(m.pool || '—')}</div>
+                                    <div>Воркер: <code>${esc(m.worker || '—')}</code></div>
+                                </div>
+                                <div class="col-12 col-md-3">
+                                    <div class="text-secondary mb-1">Шары и аптайм</div>
+                                    <div>Принято: <strong class="text-success">${acc}</strong></div>
+                                    <div>Отклонено: <strong class="${rej > 0 ? 'text-warning' : ''}">${rej}</strong> (${rejPct}%)</div>
+                                    <div>Аптайм: ${formatUptime(m.uptime)}</div>
                                 </div>
                             </div>
                             <div class="d-flex flex-wrap gap-2 pt-2 border-top">
@@ -209,7 +223,6 @@
             `;
         }
 
-        // Отправка команды в топик fleet/<esp_id>/cmd
         function sendCmd(espId, asicIp, action) {
             if (!client || !client.connected) return;
             if (!confirm(`Отправить команду "${action}" на ${asicIp} (${espId})?`)) return;
@@ -283,7 +296,6 @@
             });
         });
 
-        // Автоподключение, если ключи уже сохранены в браузере
         const saved = localStorage.getItem(STORAGE_KEY);
         if (saved) {
             try {
