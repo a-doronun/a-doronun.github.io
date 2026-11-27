@@ -88,7 +88,7 @@
             const d = Math.floor(sec / 86400);
             const h = Math.floor((sec % 86400) / 3600);
             const m = Math.floor((sec % 3600) / 60);
-            return (d > 0 ? `${d}дней ` : '') + `${h}часов ${m}минут`;
+            return (d > 0 ? `${d} дней ` : '') + `${h} часов ${m} минут`;
         }
 
         function setStatus(text, badgeClass) {
