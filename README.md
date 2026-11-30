@@ -1,6 +1,6 @@
-# Мониторинг ASIC — дашборд телеметрии майнинг-оборудования
+# Мониторинг ASIC
 
-Веб-интерфейс и система сбора телеметрии для удалённого мониторинга ASIC-майнеров (**Antminer S21**, **ElphaPex DG1+**) в реальном времени. Проект построен по бессерверной архитектуре: локальный опросник на базе **ESP** собирает метрики с устройств в локальной сети и публикует их в облачный MQTT-брокер **EMQX Serverless**, а статический SPA-дашборд на **GitHub Pages** отображает состояние парка оборудования без собственного бэкенд-сервера.
+Веб-интерфейс и система сбора телеметрии для удалённого мониторинга ASIC-майнеров в реальном времени. Проект построен по бессерверной архитектуре: локальный опросник на базе **ESP** собирает метрики с устройств в локальной сети и публикует их в облачный MQTT-брокер **EMQX Serverless**, а статический SPA-дашборд на **GitHub Pages** отображает состояние парка оборудования без собственного бэкенд-сервера.
 
 > **Статус проекта:** активная разработка (MVP). Базовый сбор телеметрии и веб-интерфейс реализованы, ведётся доработка обработки статусов отключения и исторической аналитики.
 
@@ -46,4 +46,4 @@ flowchart LR
 
 ## Overview (English)
 
-**ASIC Monitoring Dashboard** is a lightweight telemetry system for real-time monitoring of ASIC miners (**Antminer S21**, **ElphaPex DG1+**). An edge **ESP** controller polls local miner CGI endpoints (`stats.cgi`, `pools.cgi`, `warning.cgi`) and publishes normalized JSON telemetry to an **EMQX Serverless** MQTT broker. A static single-page dashboard hosted on **GitHub Pages** subscribes via MQTT over WebSockets to display live board metrics, pool shares, and hardware warnings, with **Supabase** webhook integration planned for historical analytics.
+**ASIC Monitoring Dashboard** is a lightweight telemetry system for real-time monitoring of ASIC miners. An edge **ESP** controller polls local miner CGI endpoints (`stats.cgi`, `pools.cgi`, `warning.cgi`) and publishes normalized JSON telemetry to an **EMQX Serverless** MQTT broker. A static single-page dashboard hosted on **GitHub Pages** subscribes via MQTT over WebSockets to display live board metrics, pool shares, and hardware warnings, with **Supabase** webhook integration planned for historical analytics.
