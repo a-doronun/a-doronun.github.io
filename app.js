@@ -3,7 +3,7 @@ const THEME_KEY = 'asic_theme';
 const STALE_TIMEOUT_MS = 45000; // 45 сек без новых пакетов = контроллер завис/офлайн
 let client = null;
 
-// Хранилище состояния по каждому esp_id: { telemetry, lwtOnline, lastSeen, packetTime }
+// Хранилище состояния по каждому esp_id: { telemetry, lwtOnline, lastSeen, packetTime, packetTsMs, packetRetained }
 const fleetState = {};
 
 function esc(str) {
@@ -30,6 +30,32 @@ function formatUptime(sec) {
     parts.push(`${h} ${plural(h, 'час', 'часа', 'часов')}`);
     parts.push(`${m} ${plural(m, 'минута', 'минуты', 'минут')}`);
     return parts.join(' ');
+}
+
+function formatPacketTime(state) {
+    if (state.packetTsMs > 0) {
+        const d = new Date(state.packetTsMs);
+        if (!isNaN(d.getTime())) {
+            const now = new Date();
+            const sameDay = d.getFullYear() === now.getFullYear()
+                && d.getMonth() === now.getMonth()
+                && d.getDate() === now.getDate();
+            const time = d.toLocaleTimeString('ru-RU');
+            return sameDay ? time : `${d.toLocaleDateString('ru-RU')} ${time}`;
+        }
+    }
+    return state.packetTime || '—';
+}
+
+function packetTimeTitle(state) {
+    const retainedNote = state.packetRetained ? ' (retained-пакет)' : '';
+    if (state.packetTsMs > 0) {
+        const d = new Date(state.packetTsMs);
+        if (!isNaN(d.getTime())) {
+            return `Время отправки по данным ESP: ${d.toLocaleString('ru-RU')}${retainedNote}`;
+        }
+    }
+    return `Время получения на сайте (в пакете нет ts)${retainedNote}`;
 }
 
 function setStatus(text, badgeClass) {
@@ -196,11 +222,14 @@ function renderLocation(espId) {
         </div>`;
     });
 
+    const packetTime = formatPacketTime(state);
+    const packetTitle = packetTimeTitle(state);
+
     section.innerHTML = `
         <div class="card-header py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
             <div>
                 <h5 class="mb-0">Адрес: ${esc(data.location || espId)}</h5>
-                <small class="text-secondary">Контроллер: <code>${esc(espId)}</code> • Пакет: ${state.packetTime}</small>
+                <small class="text-secondary">Контроллер: <code>${esc(espId)}</code> • <span title="${esc(packetTitle)}">Пакет: ${esc(packetTime)}</span></small>
             </div>
             <div class="d-flex align-items-center gap-2">
                 <span class="badge ${onlineBadgeClass}">${onlineCount} / ${miners.length} в сети</span>
@@ -248,14 +277,17 @@ function connectBroker(creds) {
         client.subscribe(['fleet/+/telemetry', 'fleet/+/status']);
     });
 
-    client.on('message', (topic, message) => {
+    client.on('message', (topic, message, packet) => {
         const parts = topic.split('/');
         if (parts.length !== 3) return;
         const espId = parts[1];
         const type = parts[2];
 
         if (!fleetState[espId]) {
-            fleetState[espId] = { telemetry: null, lwtOnline: true, lastSeen: 0, packetTime: '—' };
+            fleetState[espId] = {
+                telemetry: null, lwtOnline: true, lastSeen: 0,
+                packetTime: '—', packetTsMs: 0, packetRetained: false
+            };
         }
 
         if (type === 'status') {
@@ -268,8 +300,11 @@ function connectBroker(creds) {
         } else if (type === 'telemetry') {
             try {
                 const data = JSON.parse(message.toString());
+                const tsSec = Number(data.ts);
                 fleetState[espId].telemetry = data;
                 fleetState[espId].lastSeen = Date.now();
+                fleetState[espId].packetTsMs = (Number.isFinite(tsSec) && tsSec > 0) ? tsSec * 1000 : 0;
+                fleetState[espId].packetRetained = Boolean(packet && packet.retain);
                 fleetState[espId].packetTime = new Date().toLocaleTimeString('ru-RU');
                 renderLocation(espId);
             } catch (e) {
