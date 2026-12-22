@@ -2,6 +2,21 @@
 #include <Arduino.h>
 #include <IPAddress.h>
 
+enum PollStep : uint8_t {
+    STEP_STATS = 0,
+    STEP_POOLS,
+    STEP_WARNING,
+    STEP_DONE
+};
+
+struct DigestCache {
+    bool valid = false;
+    char realm[64] = "";
+    char nonce[96] = "";
+    char qop[16] = "";
+    uint32_t nc = 1;
+};
+
 struct BoardInfo {
     float hashrate = 0.0f;
     float temperature = 0.0f;
@@ -23,15 +38,19 @@ struct MinerInfo {
     uint8_t boardCount = 0;
     BoardInfo boards[4];
 
-    // Данные по пулам и воркеру
     char worker[48] = "";
     uint8_t poolCount = 0;
     PoolInfo pools[3];
     bool poolAlert = false;
     char warning[128] = "";
 
+    DigestCache digest;
+    uint8_t failCount = 0;
+    unsigned long lastFailMs = 0;
+    unsigned long backoffMs = 0;
     unsigned long lastRebootMs = 0;
 };
 
-bool pollMiner(MinerInfo& miner);
+// Выполняет один шаг опроса майнера. Возвращает true, когда опрос этого майнера завершён.
+bool pollMinerStep(MinerInfo& miner, PollStep& step);
 bool sendMinerCommand(MinerInfo& miner, const char* action);

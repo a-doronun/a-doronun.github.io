@@ -3,6 +3,7 @@
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
+#include <time.h>
 
 #include "config.h"
 #include "miner.h"
@@ -17,7 +18,10 @@ WiFiClientSecure tlsClient;
 PubSubClient mqtt(tlsClient);
 
 unsigned long lastPollMs = 0;
-unsigned long lastReconnectAttemptMs = 0;
+
+bool pollActive = false;
+size_t pollMinerIdx = 0;
+PollStep pollStep = STEP_STATS;
 
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     JsonDocument doc;
@@ -39,10 +43,16 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     }
 }
 
-void publishTelemetry() {
+bool publishTelemetry() {
     JsonDocument doc;
     doc["esp_id"] = ESP_ID;
     doc["location"] = LOCATION_NAME;
+
+    // Unix-время (UTC, сек) добавляем только после успешной SNTP-синхронизации.
+    const time_t now = time(nullptr);
+    if (now > 1700000000) {
+        doc["ts"] = static_cast<uint32_t>(now);
+    }
 
     JsonArray arr = doc["miners"].to<JsonArray>();
     for (size_t i = 0; i < MINER_COUNT; i++) {
@@ -74,14 +84,20 @@ void publishTelemetry() {
         }
     }
 
-    char payload[2560];
+    if (doc.overflowed()) {
+        Serial.println("Telemetry JsonDocument overflow (OOM)!");
+        return false;
+    }
+
+    static char payload[2560];
     size_t len = serializeJson(doc, payload, sizeof(payload));
     if (len > 0 && len < sizeof(payload)) {
         bool ok = mqtt.publish(TOPIC_TELEMETRY, (const uint8_t*)payload, len, true);
-        Serial.printf("Publish telemetry (%u bytes): %s\n", len, ok ? "OK" : "FAIL");
-    } else {
-        Serial.println("Telemetry JSON overflow!");
+        Serial.printf("Publish telemetry (%u bytes): %s\n", (unsigned)len, ok ? "OK" : "FAIL");
+        return ok;
     }
+    Serial.println("Telemetry JSON overflow!");
+    return false;
 }
 
 bool reconnectMqtt() {
@@ -94,6 +110,7 @@ bool reconnectMqtt() {
         return true;
     }
     Serial.printf("MQTT connect failed, rc=%d\n", mqtt.state());
+    tlsClient.stop();
     return false;
 }
 
@@ -109,6 +126,8 @@ void setup() {
     }
     Serial.printf("\nWi-Fi connected, IP: %s\n", WiFi.localIP().toString().c_str());
 
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+
     tlsClient.setBufferSizes(512, 2560);
     tlsClient.setInsecure();
 
@@ -120,25 +139,30 @@ void setup() {
 }
 
 void loop() {
-    if (!mqtt.connected()) {
-        unsigned long now = millis();
-        if (now - lastReconnectAttemptMs > 5000) {
-            lastReconnectAttemptMs = now;
-            reconnectMqtt();
+    unsigned long now = millis();
+    if (!pollActive) {
+        if (lastPollMs == 0 || now - lastPollMs >= POLL_INTERVAL_MS) {
+            lastPollMs = now;
+            pollActive = true;
+            pollMinerIdx = 0;
+            pollStep = STEP_STATS;
         }
     } else {
-        mqtt.loop();
-    }
-
-    unsigned long now = millis();
-    if (lastPollMs == 0 || now - lastPollMs >= POLL_INTERVAL_MS) {
-        lastPollMs = now;
-        for (size_t i = 0; i < MINER_COUNT; i++) {
-            pollMiner(miners[i]);
-            yield();
+        if (pollMinerStep(miners[pollMinerIdx], pollStep)) {
+            pollMinerIdx++;
+            pollStep = STEP_STATS;
+            if (pollMinerIdx >= MINER_COUNT) {
+                pollActive = false;
+                // Подключаемся непосредственно перед публикацией, а не заранее.
+                if (reconnectMqtt()) {
+                    const bool ok = publishTelemetry();
+                    if (ok) {
+                        mqtt.disconnect(); // штатный DISCONNECT: LWT не срабатывает
+                    }
+                    tlsClient.stop();
+                }
+            }
         }
-        if (mqtt.connected()) {
-            publishTelemetry();
-        }
+        yield();
     }
 }

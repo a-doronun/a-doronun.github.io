@@ -27,7 +27,7 @@
 #define MINER_PASS "YOUR_MINER_PASSWORD"
 
 // Интервал опроса майнеров (мс)
-#define POLL_INTERVAL_MS 15000
+#define POLL_INTERVAL_MS 60000
 
 // Сокращения моделей майнеров
 #define DG1 "ElphaPexMiner DG1+"

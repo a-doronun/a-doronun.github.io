@@ -1,6 +1,6 @@
 const STORAGE_KEY = 'emqx_fleet_creds';
 const THEME_KEY = 'asic_theme';
-const STALE_TIMEOUT_MS = 45000; // 45 сек без новых пакетов = контроллер завис/офлайн
+const STALE_TIMEOUT_MS = 180000; // 180 сек без новых пакетов = контроллер завис/офлайн
 let client = null;
 
 // Хранилище состояния по каждому esp_id: { telemetry, lwtOnline, lastSeen, packetTime, packetTsMs, packetRetained }
@@ -228,7 +228,7 @@ function renderLocation(espId) {
     section.innerHTML = `
         <div class="card-header py-3 d-flex flex-wrap justify-content-between align-items-center gap-2">
             <div>
-                <h5 class="mb-0">Адрес: ${esc(data.location || espId)}</h5>
+                <h5 class="mb-0">Локация: ${esc(data.location || espId)}</h5>
                 <small class="text-secondary">Контроллер: <code>${esc(espId)}</code> • <span title="${esc(packetTitle)}">Пакет: ${esc(packetTime)}</span></small>
             </div>
             <div class="d-flex align-items-center gap-2">
