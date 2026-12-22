@@ -1,0 +1,239 @@
+#include "miner.h"
+#include "config.h"
+#include <ESP8266WiFi.h>
+#include <ArduinoJson.h>
+#include <Hash.h>
+
+static String md5Hex(const String& text) {
+    MD5Builder md5;
+    md5.begin();
+    md5.add(text);
+    md5.calculate();
+    return md5.toString();
+}
+
+static String getDigestParam(const String& header, const String& key) {
+    String pattern = key + "=\"";
+    int start = header.indexOf(pattern);
+    if (start == -1) return "";
+    start += pattern.length();
+    int end = header.indexOf('"', start);
+    return (end == -1) ? "" : header.substring(start, end);
+}
+
+static String buildDigestHeader(const char* method, const char* uri, const String& realm, const String& nonce, const String& qop) {
+    static uint32_t nc = 1;
+    char cnonce[17];
+    snprintf(cnonce, sizeof(cnonce), "%08lx%08lx", random(), random());
+    char ncHex[9];
+    snprintf(ncHex, sizeof(ncHex), "%08x", nc++);
+
+    String ha1 = md5Hex(String(MINER_USER) + ":" + realm + ":" + String(MINER_PASS));
+    String ha2 = md5Hex(String(method) + ":" + String(uri));
+    String resp = md5Hex(ha1 + ":" + nonce + ":" + String(ncHex) + ":" + String(cnonce) + ":" + qop + ":" + ha2);
+
+    return "Digest username=\"" MINER_USER "\", realm=\"" + realm +
+           "\", nonce=\"" + nonce + "\", uri=\"" + String(uri) +
+           "\", response=\"" + resp + "\", qop=" + qop +
+           ", nc=" + String(ncHex) + ", cnonce=\"" + String(cnonce) + "\"";
+}
+
+static bool httpGetDigest(IPAddress ip, const char* uri, String& outBody) {
+    WiFiClient client;
+    client.setTimeout(2000);
+
+    if (!client.connect(ip, 80)) return false;
+    client.printf("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", uri, ip.toString().c_str());
+
+    String statusLine = client.readStringUntil('\n');
+    if (statusLine.startsWith("HTTP/1.1 401")) {
+        String wwwAuth = "";
+        while (client.connected() || client.available()) {
+            String line = client.readStringUntil('\n');
+            if (line == "\r" || line.length() == 0) break;
+            if (line.startsWith("WWW-Authenticate:")) {
+                wwwAuth = line.substring(17);
+                wwwAuth.trim();
+            }
+        }
+        client.stop();
+
+        String realm = getDigestParam(wwwAuth, "realm");
+        String nonce = getDigestParam(wwwAuth, "nonce");
+        String qop   = getDigestParam(wwwAuth, "qop");
+        if (realm.isEmpty() || nonce.isEmpty()) return false;
+
+        if (!client.connect(ip, 80)) return false;
+        String auth = buildDigestHeader("GET", uri, realm, nonce, qop);
+        client.printf("GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: %s\r\nConnection: close\r\n\r\n",
+                      uri, ip.toString().c_str(), auth.c_str());
+        statusLine = client.readStringUntil('\n');
+    }
+
+    if (!statusLine.startsWith("HTTP/1.1 200")) {
+        client.stop();
+        return false;
+    }
+
+    bool isChunked = false;
+    while (client.connected() || client.available()) {
+        String line = client.readStringUntil('\n');
+        if (line == "\r" || line.length() == 0) break;
+        if (line.indexOf("Transfer-Encoding: chunked") != -1) isChunked = true;
+    }
+
+    outBody = "";
+    if (!isChunked) {
+        outBody = client.readString();
+    } else {
+        while (client.connected() || client.available()) {
+            String sizeLine = client.readStringUntil('\n');
+            sizeLine.trim();
+            if (sizeLine.isEmpty()) continue;
+            uint32_t chunkLen = strtoul(sizeLine.c_str(), nullptr, 16);
+            if (chunkLen == 0) break;
+
+            char buf[129];
+            uint32_t remaining = chunkLen;
+            while (remaining > 0) {
+                size_t toRead = min((uint32_t)sizeof(buf) - 1, remaining);
+                size_t readNow = client.readBytes(buf, toRead);
+                if (readNow == 0) break;
+                buf[readNow] = '\0';
+                outBody += buf;
+                remaining -= readNow;
+            }
+            client.readStringUntil('\n');
+        }
+    }
+    client.stop();
+    return true;
+}
+
+static void pollPools(MinerInfo& miner) {
+    String body;
+    if (!httpGetDigest(miner.ip, "/cgi-bin/pools.cgi", body)) return;
+
+    JsonDocument filter;
+    filter["POOLS"][0]["index"] = true;
+    filter["POOLS"][0]["url"] = true;
+    filter["POOLS"][0]["user"] = true;
+    filter["POOLS"][0]["status"] = true;
+    filter["POOLS"][0]["accepted"] = true;
+    filter["POOLS"][0]["rejected"] = true;
+
+    JsonDocument doc;
+    if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return;
+
+    JsonArray pools = doc["POOLS"];
+    miner.poolCount = min((int)pools.size(), 3);
+    miner.poolAlert = false;
+    miner.worker[0] = '\0';
+
+    for (uint8_t i = 0; i < miner.poolCount; i++) {
+        JsonObject p = pools[i];
+        int idx = p["index"] | i;
+        const char* status = p["status"] | "";
+        const char* user = p["user"] | "";
+
+        if (idx == 0 && strcmp(status, "Alive") != 0) {
+            miner.poolAlert = true;
+        }
+
+        // Берём имя воркера из первого пула, где оно заполнено
+        if (miner.worker[0] == '\0' && user[0] != '\0') {
+            strlcpy(miner.worker, user, sizeof(miner.worker));
+        }
+
+        strlcpy(miner.pools[i].url, p["url"] | "", sizeof(miner.pools[i].url));
+        strlcpy(miner.pools[i].status, status, sizeof(miner.pools[i].status));
+        miner.pools[i].accepted = p["accepted"] | 0;
+        miner.pools[i].rejected = p["rejected"] | 0;
+    }
+}
+
+static void pollWarning(MinerInfo& miner) {
+    String body;
+    miner.warning[0] = '\0';
+    if (!httpGetDigest(miner.ip, "/cgi-bin/warning.cgi", body)) return;
+
+    JsonDocument filter;
+    filter["error_message"] = true;
+
+    JsonDocument doc;
+    if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) return;
+
+    const char* err = doc["error_message"] | "";
+    strlcpy(miner.warning, err, sizeof(miner.warning));
+}
+
+bool pollMiner(MinerInfo& miner) {
+    String body;
+    if (!httpGetDigest(miner.ip, "/cgi-bin/stats.cgi", body)) {
+        miner.online = false;
+        miner.hashrate = 0.0f;
+        return false;
+    }
+
+    JsonDocument filter;
+    filter["STATS"][0]["elapsed"] = true;
+    filter["STATS"][0]["chain_num"] = true;
+    filter["STATS"][0]["rate_avg"] = true;
+    filter["STATS"][0]["chain"][0]["rate_real"] = true;
+    filter["STATS"][0]["chain"][0]["hashrate"] = true;
+    filter["STATS"][0]["chain"][0]["temp_chip"] = true;
+
+    JsonDocument doc;
+    if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) {
+        miner.online = false;
+        return false;
+    }
+
+    JsonObject stats = doc["STATS"][0];
+    miner.online = true;
+    miner.uptime = stats["elapsed"] | 0;
+    miner.boardCount = min((int)(stats["chain_num"] | 0), 4);
+    JsonArray chains = stats["chain"];
+
+    if (strcmp(miner.model, DG1) == 0) {
+        miner.hashrate = 0.0f;
+        for (uint8_t i = 0; i < miner.boardCount; i++) {
+            miner.boards[i].hashrate = chains[i]["rate_real"] | 0.0f;
+            miner.hashrate += chains[i]["hashrate"] | 0.0f;
+            const char* tStr = chains[i]["temp_chip"][1] | "0";
+            miner.boards[i].temperature = atof(tStr) / 1000.0f;
+        }
+    } else {
+        miner.hashrate = (stats["rate_avg"] | 0.0f) / 1000.0f;
+        for (uint8_t i = 0; i < miner.boardCount; i++) {
+            miner.boards[i].hashrate = (chains[i]["rate_real"] | 0.0f) / 1000.0f;
+            miner.boards[i].temperature = chains[i]["temp_chip"][3] | 0.0f;
+        }
+    }
+
+    yield();
+    pollPools(miner);
+
+    if (strcmp(miner.model, DG1) != 0) {
+        yield();
+        pollWarning(miner);
+    } else {
+        miner.warning[0] = '\0';
+    }
+
+    return true;
+}
+
+bool sendMinerCommand(MinerInfo& miner, const char* action) {
+    if (millis() - miner.lastRebootMs < 180000UL && miner.lastRebootMs != 0) {
+        Serial.println("Command ignored: cooldown active");
+        return false;
+    }
+
+    String dummy;
+    if (strcmp(action, "reboot") == 0) {
+        miner.lastRebootMs = millis();
+        return httpGetDigest(miner.ip, "/cgi-bin/reboot.cgi", dummy);
+    }
+    return false;
+}

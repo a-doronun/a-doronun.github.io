@@ -1,0 +1,11 @@
+# PlatformIO build artifacts and IDE-generated files
+.pio/
+.vscode/
+
+# Local firmware secrets (use firmware/src/config.h.example as template)
+firmware/src/config.h
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+*.swp

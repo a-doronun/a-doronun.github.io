@@ -1,0 +1,34 @@
+#pragma once
+
+// Copy this file to config.h and fill in your real values.
+// config.h is ignored by git and must not be committed.
+
+// Wi-Fi
+#define WIFI_SSID "YOUR_WIFI_SSID"
+#define WIFI_PASS "YOUR_WIFI_PASSWORD"
+
+// Локация (эти данные уйдут на сайт в шифрованном JSON)
+#define ESP_ID        "esp_home"
+#define LOCATION_NAME "Дом"
+
+// EMQX Cloud Serverless
+#define MQTT_HOST "YOUR_BROKER_HOST"
+#define MQTT_PORT 8883
+#define MQTT_USER "YOUR_MQTT_USER"
+#define MQTT_PASS "YOUR_MQTT_PASSWORD"
+
+// Топики
+#define TOPIC_TELEMETRY "fleet/" ESP_ID "/telemetry"
+#define TOPIC_STATUS    "fleet/" ESP_ID "/status"
+#define TOPIC_CMD       "fleet/" ESP_ID "/cmd"
+
+// Доступ к веб-интерфейсу ASIC (Digest Auth)
+#define MINER_USER "root"
+#define MINER_PASS "YOUR_MINER_PASSWORD"
+
+// Интервал опроса майнеров (мс)
+#define POLL_INTERVAL_MS 15000
+
+// Сокращения моделей майнеров
+#define DG1 "ElphaPexMiner DG1+"
+#define S21 "Antminer S21"
