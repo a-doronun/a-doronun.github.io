@@ -23,23 +23,100 @@ bool pollActive = false;
 size_t pollMinerIdx = 0;
 PollStep pollStep = STEP_STATS;
 
-void onMqttMessage(char* topic, byte* payload, unsigned int length) {
-    JsonDocument doc;
-    if (deserializeJson(doc, payload, length)) return;
+// Команда из сайта: retained JSON в TOPIC_CMD
+// { "id": "...", "ip": "192.168.1.45", "cmd": "reboot", "ts": <unix utc sec> }
+// После обработки (успешной, устаревшей или некорректной) retained-сообщение очищается.
+constexpr uint32_t CMD_TTL_S = 120;
+constexpr int64_t CMD_FUTURE_SKEW_S = 60;
+constexpr unsigned long CMD_WAIT_MS = 2000;
+constexpr size_t CMD_ID_MAX = 40;
 
-    const char* targetIpStr = doc["ip"];
-    const char* cmd = doc["cmd"];
-    if (!targetIpStr || !cmd) return;
+char lastCmdId[CMD_ID_MAX] = "";
+bool cmdMessageSeen = false;
+bool cmdClearRetained = false;
+
+void onMqttMessage(char* topic, byte* payload, unsigned int length) {
+    if (strcmp(topic, TOPIC_CMD) != 0) return;
+
+    // Команда получена — прекращаем ожидание в handlePendingCommand().
+    cmdMessageSeen = true;
+    cmdClearRetained = true;
+
+    JsonDocument doc;
+    if (deserializeJson(doc, payload, length)) {
+        Serial.println("Cmd ignored: invalid JSON");
+        return;
+    }
+
+    const char* id = doc["id"] | "";
+    const char* targetIpStr = doc["ip"] | "";
+    const char* cmd = doc["cmd"] | "";
+    const int64_t ts = doc["ts"] | (int64_t)0;
+
+    if (!id[0] || !targetIpStr[0] || !cmd[0] || ts <= 0) {
+        Serial.println("Cmd ignored: missing fields");
+        return;
+    }
+    if (strlen(id) >= sizeof(lastCmdId)) {
+        Serial.println("Cmd ignored: id too long");
+        return;
+    }
+
+    // Время ESP ещё не синхронизировано SNTP: не трогаем retained,
+    // повторим проверку на следующем цикле.
+    const time_t now = time(nullptr);
+    if (now <= 1700000000) {
+        Serial.println("Cmd ignored: time not synced (retry next cycle)");
+        cmdMessageSeen = false;
+        cmdClearRetained = false;
+        return;
+    }
+
+    if (strcmp(id, lastCmdId) == 0) {
+        Serial.println("Cmd ignored: duplicate id");
+        return;
+    }
+
+    const int64_t age = static_cast<int64_t>(now) - ts;
+    if (age > static_cast<int64_t>(CMD_TTL_S) || age < -CMD_FUTURE_SKEW_S) {
+        Serial.printf("Cmd ignored: stale/future ts (age=%lld s)\n", (long long)age);
+        return;
+    }
 
     IPAddress targetIp;
-    if (!targetIp.fromString(targetIpStr)) return;
+    if (!targetIp.fromString(targetIpStr)) {
+        Serial.println("Cmd ignored: bad ip");
+        return;
+    }
 
     for (size_t i = 0; i < MINER_COUNT; i++) {
         if (miners[i].ip == targetIp) {
-            Serial.printf("Executing '%s' on %s\n", cmd, targetIpStr);
-            sendMinerCommand(miners[i], cmd);
-            break;
+            strlcpy(lastCmdId, id, sizeof(lastCmdId));
+            Serial.printf("Executing '%s' on %s (id=%s, age=%llds)\n",
+                          cmd, targetIpStr, id, (long long)age);
+            const bool ok = sendMinerCommand(miners[i], cmd);
+            Serial.printf("Command '%s' on %s: %s\n", cmd, targetIpStr, ok ? "OK" : "FAIL");
+            return;
         }
+    }
+    Serial.printf("Cmd ignored: unknown ip %s\n", targetIpStr);
+}
+
+void handlePendingCommand() {
+    cmdMessageSeen = false;
+    cmdClearRetained = false;
+
+    const unsigned long start = millis();
+    while (!cmdMessageSeen && (millis() - start < CMD_WAIT_MS)) {
+        mqtt.loop();
+        delay(10);
+        yield();
+    }
+
+    if (cmdClearRetained) {
+        static const uint8_t empty = 0;
+        const bool cleared = mqtt.publish(TOPIC_CMD, &empty, 0, true);
+        Serial.printf("Cmd retained cleared: %s\n", cleared ? "OK" : "FAIL");
     }
 }
 
@@ -103,9 +180,8 @@ bool publishTelemetry() {
 bool reconnectMqtt() {
     String clientId = String(ESP_ID) + "_" + String(ESP.getChipId(), HEX);
 
-    if (mqtt.connect(clientId.c_str(), MQTT_USER, MQTT_PASS, TOPIC_STATUS, 1, true, "offline")) {
+    if (mqtt.connect(clientId.c_str(), MQTT_USER, MQTT_PASS)) {
         Serial.println("MQTT connected");
-        mqtt.publish(TOPIC_STATUS, (const uint8_t*)"online", 6, true);
         mqtt.subscribe(TOPIC_CMD);
         return true;
     }
@@ -156,6 +232,7 @@ void loop() {
                 // Подключаемся непосредственно перед публикацией, а не заранее.
                 if (reconnectMqtt()) {
                     const bool ok = publishTelemetry();
+                    handlePendingCommand();
                     if (ok) {
                         mqtt.disconnect(); // штатный DISCONNECT: LWT не срабатывает
                     }

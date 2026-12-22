@@ -5,6 +5,7 @@
 #include <Hash.h>
 
 static constexpr uint16_t HTTP_TIMEOUT_MS = 1000;
+static constexpr uint16_t REBOOT_TIMEOUT_MS = 5000;
 static constexpr unsigned long MAX_BACKOFF_MS = 120000UL;
 
 static void clearBoards(MinerInfo& miner) {
@@ -31,13 +32,10 @@ static void invalidateDigest(DigestCache& cache) {
     cache.nc = 1;
 }
 
-static void resetTelemetry(MinerInfo& miner) {
+// При сбое stats.cgi помечаем майнер офлайн, но сохраняем последний успешный
+// снимок телеметрии (hashrate, платы, пулы, worker, warning) для диагностики.
+static void markOffline(MinerInfo& miner) {
     miner.online = false;
-    miner.hashrate = 0.0f;
-    miner.uptime = 0;
-    miner.warning[0] = '\0';
-    clearBoards(miner);
-    resetPools(miner);
     invalidateDigest(miner.digest);
 }
 
@@ -106,8 +104,8 @@ static String buildDigestHeader(const char* method, const char* uri, DigestCache
            "\", response=\"" + resp + "\"";
 }
 
-static bool sendGetRequest(WiFiClient& client, IPAddress ip, const char* uri, const String* authHeader) {
-    client.setTimeout(HTTP_TIMEOUT_MS);
+static bool sendGetRequest(WiFiClient& client, IPAddress ip, const char* uri, const String* authHeader, uint16_t timeoutMs) {
+    client.setTimeout(timeoutMs);
     if (!client.connect(ip, 80)) return false;
 
     if (authHeader && !authHeader->isEmpty()) {
@@ -120,18 +118,18 @@ static bool sendGetRequest(WiFiClient& client, IPAddress ip, const char* uri, co
     return true;
 }
 
-static bool httpGetDigest(MinerInfo& miner, const char* uri, String& outBody) {
+static bool httpGetDigest(MinerInfo& miner, const char* uri, String& outBody, uint16_t timeoutMs = HTTP_TIMEOUT_MS) {
     WiFiClient client;
     String auth;
 
     // 1. Если есть кэшированный nonce — шлём Authorization сразу с первого запроса
     if (miner.digest.valid) {
         auth = buildDigestHeader("GET", uri, miner.digest);
-        if (!sendGetRequest(client, miner.ip, uri, &auth)) {
+        if (!sendGetRequest(client, miner.ip, uri, &auth, timeoutMs)) {
             return false;
         }
     } else {
-        if (!sendGetRequest(client, miner.ip, uri, nullptr)) {
+        if (!sendGetRequest(client, miner.ip, uri, nullptr, timeoutMs)) {
             return false;
         }
     }
@@ -169,7 +167,7 @@ static bool httpGetDigest(MinerInfo& miner, const char* uri, String& outBody) {
         miner.digest.valid = true;
 
         auth = buildDigestHeader("GET", uri, miner.digest);
-        if (!sendGetRequest(client, miner.ip, uri, &auth)) {
+        if (!sendGetRequest(client, miner.ip, uri, &auth, timeoutMs)) {
             return false;
         }
         statusLine = client.readStringUntil('\n');
@@ -221,7 +219,7 @@ static bool httpGetDigest(MinerInfo& miner, const char* uri, String& outBody) {
 static bool pollStats(MinerInfo& miner) {
     String body;
     if (!httpGetDigest(miner, "/cgi-bin/stats.cgi", body)) {
-        resetTelemetry(miner);
+        markOffline(miner);
         recordFailure(miner);
         return false;
     }
@@ -236,7 +234,7 @@ static bool pollStats(MinerInfo& miner) {
 
     JsonDocument doc;
     if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) {
-        resetTelemetry(miner);
+        markOffline(miner);
         recordFailure(miner);
         return false;
     }
@@ -271,8 +269,8 @@ static bool pollStats(MinerInfo& miner) {
 
 static void pollPools(MinerInfo& miner) {
     String body;
+    // При ошибке оставляем последний успешный снимок пулов, а не затираем его.
     if (!httpGetDigest(miner, "/cgi-bin/pools.cgi", body)) {
-        resetPools(miner);
         return;
     }
 
@@ -286,7 +284,6 @@ static void pollPools(MinerInfo& miner) {
 
     JsonDocument doc;
     if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) {
-        resetPools(miner);
         return;
     }
 
@@ -317,7 +314,7 @@ static void pollPools(MinerInfo& miner) {
 
 static void pollWarning(MinerInfo& miner) {
     String body;
-    miner.warning[0] = '\0';
+    // При ошибке оставляем последнее известное предупреждение.
     if (!httpGetDigest(miner, "/cgi-bin/warning.cgi", body)) return;
 
     JsonDocument filter;
@@ -377,7 +374,7 @@ bool sendMinerCommand(MinerInfo& miner, const char* action) {
     String dummy;
     if (strcmp(action, "reboot") == 0) {
         miner.lastRebootMs = millis();
-        bool ok = httpGetDigest(miner, "/cgi-bin/reboot.cgi", dummy);
+        bool ok = httpGetDigest(miner, "/cgi-bin/reboot.cgi", dummy, REBOOT_TIMEOUT_MS);
         if (ok) {
             invalidateDigest(miner.digest);
         }

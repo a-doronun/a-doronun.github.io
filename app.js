@@ -1,9 +1,11 @@
 const STORAGE_KEY = 'emqx_fleet_creds';
 const THEME_KEY = 'asic_theme';
-const STALE_TIMEOUT_MS = 180000; // 180 сек без новых пакетов = контроллер завис/офлайн
+const STALE_TIMEOUT_MS = 180000; // контроллер онлайн, если последняя телеметрия была меньше STALE_TIMEOUT_MS назад
+const CMD_COOLDOWN_MS = 2000; // блокировка повторного клика по кнопке команды
 let client = null;
+const pendingCmds = new Set();
 
-// Хранилище состояния по каждому esp_id: { telemetry, lwtOnline, lastSeen, packetTime, packetTsMs, packetRetained }
+// Хранилище состояния по каждому esp_id: { telemetry, lastSeen, packetTime, packetTsMs, packetRetained }
 const fleetState = {};
 
 function esc(str) {
@@ -85,9 +87,9 @@ function renderLocation(espId) {
         container.appendChild(section);
     }
 
-    // Контроллер считается онлайн, только если LWT != 'offline' И свежий пакет был < 45с назад
-    const isStale = (Date.now() - state.lastSeen) > STALE_TIMEOUT_MS;
-    const isEspOnline = (state.lwtOnline !== false) && !isStale;
+    // Контроллер онлайн, если последняя телеметрия была меньше STALE_TIMEOUT_MS назад
+    const isStale = Boolean(state.telemetry) && (Date.now() - state.lastSeen) > STALE_TIMEOUT_MS;
+    const isEspOnline = Boolean(state.telemetry) && !isStale;
 
     const espBadge = isEspOnline
         ? `<span class="badge text-bg-success">ESP Online</span>`
@@ -173,6 +175,14 @@ function renderLocation(espId) {
             ? `<div class="alert alert-danger py-2 px-3 mb-3 small"><strong>Warning:</strong> ${esc(m.warn)}</div>`
             : '';
 
+        const staleBlock = !minerOnline
+            ? `<div class="alert alert-secondary py-2 px-3 mb-3 small">
+                   ${!isEspOnline ? 'Нет связи с контроллером' : 'Майнер офлайн'} — показаны последние известные данные.
+               </div>`
+            : '';
+        // При офлайне ESP весь элемент уже приглушён; при офлайне майнера приглушаем только детали
+        const detailsDim = (isEspOnline && !m.online) ? 'opacity-75' : '';
+
         const isOpen = openCollapses.has(collapseId) ? 'show' : '';
         const disableAttr = isEspOnline ? '' : 'disabled';
 
@@ -192,28 +202,31 @@ function renderLocation(espId) {
             </div>
             <div id="${collapseId}" class="collapse ${isOpen} border-top bg-body-secondary">
                 <div class="p-3 small">
-                    ${warnBlock}
-                    <div class="row g-2 mb-3 pb-2 border-bottom border-secondary-subtle">
-                        <div class="col-12 col-lg-4">
-                            <span class="text-secondary">Воркер:</span> <code>${esc(m.worker || '—')}</code>
+                    ${staleBlock}
+                    <div class="${detailsDim}">
+                        ${warnBlock}
+                        <div class="row g-2 mb-3 pb-2 border-bottom border-secondary-subtle">
+                            <div class="col-12 col-lg-4">
+                                <span class="text-secondary">Воркер:</span> <code>${esc(m.worker || '—')}</code>
+                            </div>
+                            <div class="col-12 col-lg-8">
+                                <span class="text-secondary">Аптайм:</span> <strong>${formatUptime(m.uptime)}</strong>
+                            </div>
                         </div>
-                        <div class="col-12 col-lg-8">
-                            <span class="text-secondary">Аптайм:</span> <strong>${formatUptime(m.uptime)}</strong>
-                        </div>
-                    </div>
-                    <div class="row g-3 mb-3">
-                        <div class="col-12 col-lg-4">
-                            <div class="text-secondary mb-1">Состояние хэш-плат</div>
-                            ${boardsDetail}
-                        </div>
-                        <div class="col-12 col-lg-8">
-                            <div class="text-secondary mb-1">Пулы</div>
-                            ${poolsDetail}
+                        <div class="row g-3 mb-3">
+                            <div class="col-12 col-lg-4">
+                                <div class="text-secondary mb-1">Состояние хэш-плат</div>
+                                ${boardsDetail}
+                            </div>
+                            <div class="col-12 col-lg-8">
+                                <div class="text-secondary mb-1">Пулы</div>
+                                ${poolsDetail}
+                            </div>
                         </div>
                     </div>
                     <div class="d-flex flex-wrap gap-2 pt-2 border-top">
                         <button class="btn btn-sm btn-outline-warning" ${disableAttr}
-                            onclick="sendCmd('${esc(espId)}', '${esc(m.ip)}', 'reboot')">
+                            onclick="sendCmd(this, '${esc(espId)}', '${esc(m.ip)}', 'reboot')">
                             Перезагрузить
                         </button>
                     </div>
@@ -241,14 +254,82 @@ function renderLocation(espId) {
     `;
 }
 
-function sendCmd(espId, asicIp, action) {
-    if (!client || !client.connected) return;
+function generateCommandId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+        return window.crypto.randomUUID().replace(/-/g, '');
+    }
+    const bytes = new Uint8Array(16);
+    if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+        window.crypto.getRandomValues(bytes);
+    } else {
+        for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function showNotice(text, variant = 'primary') {
+    let container = document.getElementById('toast-container');
+    if (!container) {
+        container = document.createElement('div');
+        container.id = 'toast-container';
+        container.className = 'toast-container position-fixed bottom-0 end-0 p-3';
+        container.style.pointerEvents = 'none';
+        container.style.zIndex = '1090';
+        document.body.appendChild(container);
+    }
+
+    const el = document.createElement('div');
+    el.className = `toast align-items-center text-bg-${variant} border-0`;
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    el.style.pointerEvents = 'auto';
+    const body = document.createElement('div');
+    body.className = 'd-flex';
+    const msg = document.createElement('div');
+    msg.className = 'toast-body';
+    msg.textContent = text;
+    body.appendChild(msg);
+    el.appendChild(body);
+    container.appendChild(el);
+
+    if (window.bootstrap && typeof bootstrap.Toast === 'function') {
+        el.addEventListener('hidden.bs.toast', () => el.remove());
+        new bootstrap.Toast(el, { delay: 4000 }).show();
+    } else {
+        setTimeout(() => el.remove(), 4000);
+    }
+}
+
+function sendCmd(btn, espId, asicIp, action) {
+    if (!client || !client.connected) {
+        showNotice('Нет подключения к брокеру — команда не отправлена.', 'danger');
+        return;
+    }
+
+    const key = `${espId}|${asicIp}|${action}`;
+    if (pendingCmds.has(key)) return;
     if (!confirm(`Отправить команду "${action}" на ${asicIp} (${espId})?`)) return;
 
+    pendingCmds.add(key);
+    if (btn) btn.disabled = true;
+    setTimeout(() => {
+        pendingCmds.delete(key);
+        if (btn && btn.isConnected) btn.disabled = false;
+    }, CMD_COOLDOWN_MS);
+
     const topic = `fleet/${espId}/cmd`;
-    const payload = JSON.stringify({ ip: asicIp, cmd: action });
-    client.publish(topic, payload, { qos: 1 }, (err) => {
-        if (err) alert('Ошибка отправки: ' + err.message);
+    const payload = {
+        id: generateCommandId(),
+        ip: asicIp,
+        cmd: action,
+        ts: Math.floor(Date.now() / 1000)
+    };
+    client.publish(topic, JSON.stringify(payload), { qos: 1, retain: true }, (err) => {
+        if (err) {
+            showNotice('Ошибка отправки команды: ' + err.message, 'danger');
+        } else {
+            showNotice('Команда отправлена. ESP выполнит её при следующем подключении (до ~60 с).', 'success');
+        }
     });
 }
 
@@ -274,42 +355,37 @@ function connectBroker(creds) {
             document.getElementById('waiting-msg').classList.remove('d-none');
         }
         setStatus('EMQX Online', 'text-bg-success');
-        client.subscribe(['fleet/+/telemetry', 'fleet/+/status']);
+        client.subscribe(['fleet/+/telemetry']);
     });
 
     client.on('message', (topic, message, packet) => {
         const parts = topic.split('/');
-        if (parts.length !== 3) return;
+        if (parts.length !== 3 || parts[0] !== 'fleet' || parts[2] !== 'telemetry') return;
         const espId = parts[1];
-        const type = parts[2];
 
         if (!fleetState[espId]) {
             fleetState[espId] = {
-                telemetry: null, lwtOnline: true, lastSeen: 0,
+                telemetry: null, lastSeen: 0,
                 packetTime: '—', packetTsMs: 0, packetRetained: false
             };
         }
 
-        if (type === 'status') {
-            const statusStr = message.toString().trim();
-            fleetState[espId].lwtOnline = (statusStr === 'online');
-            if (statusStr === 'online') {
-                fleetState[espId].lastSeen = Date.now();
-            }
+        try {
+            const data = JSON.parse(message.toString());
+            const tsSec = Number(data.ts);
+            const tsMs = (Number.isFinite(tsSec) && tsSec > 0) ? tsSec * 1000 : 0;
+            const isRetained = Boolean(packet && packet.retain);
+
+            fleetState[espId].telemetry = data;
+            fleetState[espId].packetTsMs = tsMs;
+            fleetState[espId].packetRetained = isRetained;
+            fleetState[espId].packetTime = new Date().toLocaleTimeString('ru-RU');
+            // Для retained-пакета свежесть считаем по времени из payload.ts,
+            // а без ts такие данные не считаем свежими (lastSeen = 0)
+            fleetState[espId].lastSeen = isRetained ? tsMs : Date.now();
             renderLocation(espId);
-        } else if (type === 'telemetry') {
-            try {
-                const data = JSON.parse(message.toString());
-                const tsSec = Number(data.ts);
-                fleetState[espId].telemetry = data;
-                fleetState[espId].lastSeen = Date.now();
-                fleetState[espId].packetTsMs = (Number.isFinite(tsSec) && tsSec > 0) ? tsSec * 1000 : 0;
-                fleetState[espId].packetRetained = Boolean(packet && packet.retain);
-                fleetState[espId].packetTime = new Date().toLocaleTimeString('ru-RU');
-                renderLocation(espId);
-            } catch (e) {
-                console.error('Ошибка парсинга JSON:', e);
-            }
+        } catch (e) {
+            console.error('Ошибка парсинга JSON:', e);
         }
     });
 
@@ -326,7 +402,7 @@ function connectBroker(creds) {
     });
 }
 
-// Фоновая проверка каждые 5 секунд: не завис ли какой-нибудь контроллер
+// Фоновая проверка каждые 5 секунд: не устарела ли телеметрия какого-нибудь контроллера
 setInterval(() => {
     Object.keys(fleetState).forEach(espId => {
         const st = fleetState[espId];

@@ -19,10 +19,9 @@
 
 // Топики
 #define TOPIC_TELEMETRY "fleet/" ESP_ID "/telemetry"
-#define TOPIC_STATUS    "fleet/" ESP_ID "/status"
 #define TOPIC_CMD       "fleet/" ESP_ID "/cmd"
 
-// Доступ к веб-интерфейсу ASIC (Digest Auth)
+// Доступ к веб-интерфейсу ASIC (Digest Auth), по умолчанию root:root
 #define MINER_USER "root"
 #define MINER_PASS "YOUR_MINER_PASSWORD"
 
