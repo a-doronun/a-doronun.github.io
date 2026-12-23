@@ -6,6 +6,7 @@
 
 static constexpr uint16_t HTTP_TIMEOUT_MS = 1000;
 static constexpr uint16_t REBOOT_TIMEOUT_MS = 5000;
+static constexpr uint16_t SET_CONF_TIMEOUT_MS = 5000;
 static constexpr unsigned long MAX_BACKOFF_MS = 120000UL;
 
 static void clearBoards(MinerInfo& miner) {
@@ -104,32 +105,39 @@ static String buildDigestHeader(const char* method, const char* uri, DigestCache
            "\", response=\"" + resp + "\"";
 }
 
-static bool sendGetRequest(WiFiClient& client, IPAddress ip, const char* uri, const String* authHeader, uint16_t timeoutMs) {
+static bool sendHttpRequest(WiFiClient& client, IPAddress ip, const char* method, const char* uri,
+                            const String* authHeader, const String* jsonBody, uint16_t timeoutMs) {
     client.setTimeout(timeoutMs);
     if (!client.connect(ip, 80)) return false;
 
+    client.printf("%s %s HTTP/1.1\r\nHost: %s\r\n", method, uri, ip.toString().c_str());
     if (authHeader && !authHeader->isEmpty()) {
-        client.printf("GET %s HTTP/1.1\r\nHost: %s\r\nAuthorization: %s\r\nConnection: close\r\n\r\n",
-                      uri, ip.toString().c_str(), authHeader->c_str());
-    } else {
-        client.printf("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
-                      uri, ip.toString().c_str());
+        client.printf("Authorization: %s\r\n", authHeader->c_str());
+    }
+    if (jsonBody) {
+        client.printf("Content-Type: application/json\r\nContent-Length: %u\r\n",
+                      (unsigned)jsonBody->length());
+    }
+    client.print("Connection: close\r\n\r\n");
+    if (jsonBody && jsonBody->length() > 0) {
+        client.write(reinterpret_cast<const uint8_t*>(jsonBody->c_str()), jsonBody->length());
     }
     return true;
 }
 
-static bool httpGetDigest(MinerInfo& miner, const char* uri, String& outBody, uint16_t timeoutMs = HTTP_TIMEOUT_MS) {
+static bool httpDigestRequest(MinerInfo& miner, const char* method, const char* uri,
+                              const String* requestBody, String& outBody, uint16_t timeoutMs) {
     WiFiClient client;
     String auth;
 
     // 1. Если есть кэшированный nonce — шлём Authorization сразу с первого запроса
     if (miner.digest.valid) {
-        auth = buildDigestHeader("GET", uri, miner.digest);
-        if (!sendGetRequest(client, miner.ip, uri, &auth, timeoutMs)) {
+        auth = buildDigestHeader(method, uri, miner.digest);
+        if (!sendHttpRequest(client, miner.ip, method, uri, &auth, requestBody, timeoutMs)) {
             return false;
         }
     } else {
-        if (!sendGetRequest(client, miner.ip, uri, nullptr, timeoutMs)) {
+        if (!sendHttpRequest(client, miner.ip, method, uri, nullptr, requestBody, timeoutMs)) {
             return false;
         }
     }
@@ -166,8 +174,8 @@ static bool httpGetDigest(MinerInfo& miner, const char* uri, String& outBody, ui
         miner.digest.nc = 1;
         miner.digest.valid = true;
 
-        auth = buildDigestHeader("GET", uri, miner.digest);
-        if (!sendGetRequest(client, miner.ip, uri, &auth, timeoutMs)) {
+        auth = buildDigestHeader(method, uri, miner.digest);
+        if (!sendHttpRequest(client, miner.ip, method, uri, &auth, requestBody, timeoutMs)) {
             return false;
         }
         statusLine = client.readStringUntil('\n');
@@ -214,6 +222,15 @@ static bool httpGetDigest(MinerInfo& miner, const char* uri, String& outBody, ui
     }
     client.stop();
     return true;
+}
+
+static bool httpGetDigest(MinerInfo& miner, const char* uri, String& outBody, uint16_t timeoutMs = HTTP_TIMEOUT_MS) {
+    return httpDigestRequest(miner, "GET", uri, nullptr, outBody, timeoutMs);
+}
+
+static bool httpPostJsonDigest(MinerInfo& miner, const char* uri, const String& body,
+                               String& outBody, uint16_t timeoutMs = HTTP_TIMEOUT_MS) {
+    return httpDigestRequest(miner, "POST", uri, &body, outBody, timeoutMs);
 }
 
 static bool pollStats(MinerInfo& miner) {
@@ -381,4 +398,61 @@ bool sendMinerCommand(MinerInfo& miner, const char* action) {
         return ok;
     }
     return false;
+}
+
+bool applyPoolChanges(MinerInfo& miner, const PoolChange* changes, uint8_t count) {
+    if (!changes || count == 0 || count > MAX_POOL_CHANGES) {
+        Serial.println("Set pools: no valid changes");
+        return false;
+    }
+
+    String body;
+    if (!httpGetDigest(miner, "/cgi-bin/get_miner_conf.cgi", body, SET_CONF_TIMEOUT_MS)) {
+        Serial.println("Set pools: get_miner_conf failed");
+        return false;
+    }
+
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, body);
+    if (err) {
+        Serial.printf("Set pools: get_miner_conf parse error (%s)\n", err.c_str());
+        return false;
+    }
+
+    JsonVariant poolsVar = doc["pools"];
+    if (!poolsVar.is<JsonArray>()) {
+        Serial.println("Set pools: pools missing in miner config");
+        return false;
+    }
+    JsonArray pools = poolsVar.as<JsonArray>();
+    const size_t poolCount = pools.size();
+
+    // Сначала проверяем все индексы, чтобы не применить частичный набор.
+    for (uint8_t c = 0; c < count; c++) {
+        const uint8_t idx = changes[c].index;
+        if (idx >= poolCount || !pools[idx].is<JsonObject>()) {
+            Serial.printf("Set pools: invalid pool index %u (miner has %u)\n",
+                          (unsigned)idx, (unsigned)poolCount);
+            return false;
+        }
+    }
+
+    // Меняем только url, сохраняя user/pass и все остальные поля конфига.
+    for (uint8_t c = 0; c < count; c++) {
+        pools[changes[c].index]["url"] = changes[c].url;
+    }
+
+    String requestBody;
+    requestBody.reserve(measureJson(doc));
+    serializeJson(doc, requestBody);
+
+    String response;
+    if (!httpPostJsonDigest(miner, "/cgi-bin/set_miner_conf.cgi", requestBody, response, SET_CONF_TIMEOUT_MS)) {
+        Serial.println("Set pools: set_miner_conf failed");
+        return false;
+    }
+
+    Serial.printf("Set pools: applied %u change(s) on %s\n",
+                  (unsigned)count, miner.ip.toString().c_str());
+    return true;
 }

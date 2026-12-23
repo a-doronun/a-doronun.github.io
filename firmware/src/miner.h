@@ -29,6 +29,14 @@ struct PoolInfo {
     uint32_t rejected = 0;
 };
 
+constexpr uint8_t MAX_POOL_CHANGES = 3;
+constexpr size_t POOL_URL_MAX = 128;
+
+struct PoolChange {
+    uint8_t index = 0;
+    char url[POOL_URL_MAX] = "";
+};
+
 struct MinerInfo {
     const char* model;
     IPAddress ip;
@@ -54,3 +62,6 @@ struct MinerInfo {
 // Выполняет один шаг опроса майнера. Возвращает true, когда опрос этого майнера завершён.
 bool pollMinerStep(MinerInfo& miner, PollStep& step);
 bool sendMinerCommand(MinerInfo& miner, const char* action);
+// Read-Modify-Write: читает get_miner_conf.cgi, меняет только url указанных пулов
+// и отправляет конфиг обратно через set_miner_conf.cgi.
+bool applyPoolChanges(MinerInfo& miner, const PoolChange* changes, uint8_t count);

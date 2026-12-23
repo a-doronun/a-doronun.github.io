@@ -24,16 +24,100 @@ size_t pollMinerIdx = 0;
 PollStep pollStep = STEP_STATS;
 
 // Команда из сайта: retained JSON в TOPIC_CMD
-// { "id": "...", "ip": "192.168.1.45", "cmd": "reboot", "ts": <unix utc sec> }
+// reboot:    { "id": "...", "ip": "192.168.1.45", "cmd": "reboot", "ts": <unix utc sec> }
+// set_pools: { "id": "...", "ip": "...", "cmd": "set_pools",
+//              "pools": [{ "index": 0, "url": "stratum+tcp://..." }],
+//              "reboot": true, "ts": <unix utc sec> }
 // После обработки (успешной, устаревшей или некорректной) retained-сообщение очищается.
 constexpr uint32_t CMD_TTL_S = 120;
 constexpr int64_t CMD_FUTURE_SKEW_S = 60;
 constexpr unsigned long CMD_WAIT_MS = 2000;
 constexpr size_t CMD_ID_MAX = 40;
 
+enum class PendingCmdType : uint8_t {
+    NONE = 0,
+    REBOOT,
+    SET_POOLS
+};
+
+struct PendingCommand {
+    PendingCmdType type = PendingCmdType::NONE;
+    size_t minerIdx = 0;
+    bool rebootAfter = false;
+    uint8_t poolCount = 0;
+    PoolChange poolChanges[MAX_POOL_CHANGES];
+    char id[CMD_ID_MAX] = "";
+};
+
+PendingCommand pendingCmd;
 char lastCmdId[CMD_ID_MAX] = "";
 bool cmdMessageSeen = false;
 bool cmdClearRetained = false;
+
+bool parseSetPools(JsonDocument& doc, PendingCommand& out) {
+    JsonVariant poolsVar = doc["pools"];
+    if (!poolsVar.is<JsonArray>()) {
+        Serial.println("Cmd 'set_pools' invalid: pools must be an array");
+        return false;
+    }
+    JsonArray pools = poolsVar.as<JsonArray>();
+    const size_t count = pools.size();
+    if (count < 1 || count > MAX_POOL_CHANGES) {
+        Serial.printf("Cmd 'set_pools' invalid: pool count %u (expected 1..%u)\n",
+                      (unsigned)count, (unsigned)MAX_POOL_CHANGES);
+        return false;
+    }
+
+    JsonVariant rebootVar = doc["reboot"];
+    if (!rebootVar.is<bool>()) {
+        Serial.println("Cmd 'set_pools' invalid: reboot must be boolean");
+        return false;
+    }
+
+    bool seen[MAX_POOL_CHANGES] = {false, false, false};
+    for (size_t i = 0; i < count; i++) {
+        JsonVariant entryVar = pools[i];
+        if (!entryVar.is<JsonObject>()) {
+            Serial.printf("Cmd 'set_pools' invalid: pool[%u] is not object\n", (unsigned)i);
+            return false;
+        }
+        JsonObject entry = entryVar.as<JsonObject>();
+
+        JsonVariant indexVar = entry["index"];
+        JsonVariant urlVar = entry["url"];
+        if (!indexVar.is<int>() || !urlVar.is<const char*>()) {
+            Serial.printf("Cmd 'set_pools' invalid: pool[%u] needs index and url\n", (unsigned)i);
+            return false;
+        }
+
+        const int index = indexVar.as<int>();
+        const char* url = urlVar.as<const char*>();
+        if (index < 0 || index >= MAX_POOL_CHANGES) {
+            Serial.printf("Cmd 'set_pools' invalid: index %d out of range\n", index);
+            return false;
+        }
+        if (seen[index]) {
+            Serial.printf("Cmd 'set_pools' invalid: duplicate index %d\n", index);
+            return false;
+        }
+        if (!url || url[0] == '\0') {
+            Serial.println("Cmd 'set_pools' invalid: empty url");
+            return false;
+        }
+        if (strlen(url) >= POOL_URL_MAX) {
+            Serial.printf("Cmd 'set_pools' invalid: url too long (%u)\n", (unsigned)strlen(url));
+            return false;
+        }
+
+        seen[index] = true;
+        out.poolChanges[i].index = static_cast<uint8_t>(index);
+        strlcpy(out.poolChanges[i].url, url, sizeof(out.poolChanges[i].url));
+    }
+
+    out.poolCount = static_cast<uint8_t>(count);
+    out.rebootAfter = rebootVar.as<bool>();
+    return true;
+}
 
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     if (strcmp(topic, TOPIC_CMD) != 0) return;
@@ -41,6 +125,7 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     // Команда получена — прекращаем ожидание в handlePendingCommand().
     cmdMessageSeen = true;
     cmdClearRetained = true;
+    pendingCmd.type = PendingCmdType::NONE;
 
     JsonDocument doc;
     if (deserializeJson(doc, payload, length)) {
@@ -91,18 +176,64 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 
     for (size_t i = 0; i < MINER_COUNT; i++) {
         if (miners[i].ip == targetIp) {
-            strlcpy(lastCmdId, id, sizeof(lastCmdId));
-            Serial.printf("Executing '%s' on %s (id=%s, age=%llds)\n",
+            pendingCmd.minerIdx = i;
+            if (strcmp(cmd, "reboot") == 0) {
+                pendingCmd.type = PendingCmdType::REBOOT;
+            } else if (strcmp(cmd, "set_pools") == 0) {
+                if (!parseSetPools(doc, pendingCmd)) {
+                    pendingCmd.type = PendingCmdType::NONE;
+                    return;
+                }
+                pendingCmd.type = PendingCmdType::SET_POOLS;
+            } else {
+                Serial.printf("Cmd ignored: unknown cmd '%s'\n", cmd);
+                return;
+            }
+            strlcpy(pendingCmd.id, id, sizeof(pendingCmd.id));
+            Serial.printf("Cmd accepted: '%s' on %s (id=%s, age=%llds)\n",
                           cmd, targetIpStr, id, (long long)age);
-            const bool ok = sendMinerCommand(miners[i], cmd);
-            Serial.printf("Command '%s' on %s: %s\n", cmd, targetIpStr, ok ? "OK" : "FAIL");
             return;
         }
     }
     Serial.printf("Cmd ignored: unknown ip %s\n", targetIpStr);
 }
 
+void executePendingCommand() {
+    if (pendingCmd.type == PendingCmdType::NONE) return;
+
+    MinerInfo& miner = miners[pendingCmd.minerIdx];
+    strlcpy(lastCmdId, pendingCmd.id, sizeof(lastCmdId));
+
+    if (pendingCmd.type == PendingCmdType::REBOOT) {
+        Serial.printf("Executing 'reboot' on %s (id=%s)\n",
+                      miner.ip.toString().c_str(), pendingCmd.id);
+        const bool ok = sendMinerCommand(miner, "reboot");
+        Serial.printf("Command 'reboot' on %s: %s\n",
+                      miner.ip.toString().c_str(), ok ? "OK" : "FAIL");
+    } else if (pendingCmd.type == PendingCmdType::SET_POOLS) {
+        Serial.printf("Executing 'set_pools' on %s (id=%s, changes=%u, reboot=%s)\n",
+                      miner.ip.toString().c_str(), pendingCmd.id,
+                      (unsigned)pendingCmd.poolCount,
+                      pendingCmd.rebootAfter ? "yes" : "no");
+        const bool applied = applyPoolChanges(miner, pendingCmd.poolChanges, pendingCmd.poolCount);
+        if (!applied) {
+            Serial.printf("Command 'set_pools' on %s: FAIL\n", miner.ip.toString().c_str());
+        } else if (pendingCmd.rebootAfter) {
+            Serial.println("Set pools: rebooting miner");
+            const bool rebootOk = sendMinerCommand(miner, "reboot");
+            Serial.printf("Command 'set_pools' on %s: applied, reboot %s\n",
+                          miner.ip.toString().c_str(), rebootOk ? "OK" : "FAIL");
+        } else {
+            Serial.printf("Command 'set_pools' on %s: OK (no reboot)\n",
+                          miner.ip.toString().c_str());
+        }
+    }
+
+    pendingCmd.type = PendingCmdType::NONE;
+}
+
 void handlePendingCommand() {
+    pendingCmd.type = PendingCmdType::NONE;
     cmdMessageSeen = false;
     cmdClearRetained = false;
 
@@ -112,6 +243,9 @@ void handlePendingCommand() {
         delay(10);
         yield();
     }
+
+    // Выполняем команду уже после выхода из MQTT-callback (вне mqtt.loop()).
+    executePendingCommand();
 
     if (cmdClearRetained) {
         static const uint8_t empty = 0;

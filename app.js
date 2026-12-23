@@ -4,6 +4,7 @@ const STALE_TIMEOUT_MS = 180000; // контроллер онлайн, если 
 const CMD_COOLDOWN_MS = 2000; // блокировка повторного клика по кнопке команды
 let client = null;
 const pendingCmds = new Set();
+let poolsEditState = null;
 
 // Хранилище состояния по каждому esp_id: { telemetry, lastSeen, packetTime, packetTsMs, packetRetained }
 const fleetState = {};
@@ -229,6 +230,10 @@ function renderLocation(espId) {
                             onclick="sendCmd(this, '${esc(espId)}', '${esc(m.ip)}', 'reboot')">
                             Перезагрузить
                         </button>
+                        <button class="btn btn-sm btn-outline-secondary" ${disableAttr}
+                            onclick="openPoolsModal('${esc(espId)}', '${esc(m.ip)}')">
+                            Изменить пулы
+                        </button>
                     </div>
                 </div>
             </div>
@@ -333,6 +338,95 @@ function sendCmd(btn, espId, asicIp, action) {
     });
 }
 
+function openPoolsModal(espId, ip) {
+    const st = fleetState[espId];
+    const miner = (st && st.telemetry && Array.isArray(st.telemetry.miners))
+        ? st.telemetry.miners.find(x => x.ip === ip)
+        : null;
+    if (!miner) return;
+
+    const pools = Array.isArray(miner.pools) ? miner.pools : [];
+    poolsEditState = { espId, ip, pools };
+
+    document.getElementById('pools-modal-target').innerHTML =
+        `${esc(miner.model)} <code>${esc(ip)}</code> · ${esc((st.telemetry && st.telemetry.location) || espId)}`;
+
+    const fields = document.getElementById('pools-modal-fields');
+    const saveBtn = document.getElementById('btn-pools-save');
+    if (!pools.length) {
+        fields.innerHTML = '<div class="text-secondary small">У этого майнера нет данных о пулах.</div>';
+        saveBtn.disabled = true;
+    } else {
+        fields.innerHTML = pools.map((p, i) => `
+            <div class="mb-3">
+                <label class="form-label small text-secondary" for="pool-url-${i}">Пул ${i + 1}</label>
+                <input type="text" class="form-control form-control-sm" id="pool-url-${i}"
+                       data-pool-index="${i}" value="${esc(p.url || '')}">
+            </div>`).join('');
+        saveBtn.disabled = false;
+    }
+    document.getElementById('pools-reboot').checked = true;
+
+    bootstrap.Modal.getOrCreateInstance(document.getElementById('pools-modal')).show();
+}
+
+function savePoolsModal() {
+    if (!poolsEditState) return;
+    if (!client || !client.connected) {
+        showNotice('Нет подключения к брокеру — команда не отправлена.', 'danger');
+        return;
+    }
+
+    const { espId, ip, pools } = poolsEditState;
+    const key = `${espId}|${ip}|set_pools`;
+    if (pendingCmds.has(key)) return;
+
+    const changes = [];
+    pools.forEach((p, i) => {
+        const input = document.getElementById(`pool-url-${i}`);
+        if (!input) return;
+        const newUrl = input.value.trim();
+        if (newUrl !== '' && newUrl !== String(p.url || '')) {
+            changes.push({ index: i, url: newUrl });
+        }
+    });
+    if (!changes.length) {
+        showNotice('Адреса пулов не изменены.', 'secondary');
+        return;
+    }
+
+    const saveBtn = document.getElementById('btn-pools-save');
+    pendingCmds.add(key);
+    saveBtn.disabled = true;
+    setTimeout(() => {
+        pendingCmds.delete(key);
+        if (saveBtn.isConnected) saveBtn.disabled = false;
+    }, CMD_COOLDOWN_MS);
+
+    const payload = {
+        id: generateCommandId(),
+        ip,
+        cmd: 'set_pools',
+        pools: changes,
+        reboot: document.getElementById('pools-reboot').checked,
+        ts: Math.floor(Date.now() / 1000)
+    };
+    client.publish(`fleet/${espId}/cmd`, JSON.stringify(payload), { qos: 1, retain: true }, (err) => {
+        if (err) {
+            showNotice('Ошибка отправки команды: ' + err.message, 'danger');
+            return;
+        }
+        showNotice('Команда отправлена. ESP выполнит её при следующем подключении (до ~60 с).', 'success');
+        const modal = bootstrap.Modal.getInstance(document.getElementById('pools-modal'));
+        if (modal) modal.hide();
+    });
+}
+
+document.getElementById('btn-pools-save').addEventListener('click', savePoolsModal);
+document.getElementById('pools-modal').addEventListener('hidden.bs.modal', () => {
+    document.getElementById('btn-pools-save').disabled = false;
+});
+
 function connectBroker(creds) {
     const errBox = document.getElementById('auth-error');
     errBox.classList.add('d-none');
@@ -415,8 +509,11 @@ setInterval(() => {
 function updateThemeButton() {
     const isDark = document.documentElement.getAttribute('data-bs-theme') !== 'light';
     const btn = document.getElementById('btn-theme');
-    btn.textContent = isDark ? 'Светлая' : 'Тёмная';
-    btn.title = isDark ? 'Переключить на светлую тему' : 'Переключить на тёмную тему';
+    const icon = btn.querySelector('i');
+    if (icon) icon.className = isDark ? 'bi bi-sun' : 'bi bi-moon-stars';
+    const label = isDark ? 'Переключить на светлую тему' : 'Переключить на тёмную тему';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
 }
 
 function toggleTheme() {
