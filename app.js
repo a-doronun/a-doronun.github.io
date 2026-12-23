@@ -1,20 +1,32 @@
 const STORAGE_KEY = 'emqx_fleet_creds';
 const THEME_KEY = 'asic_theme';
-const STALE_TIMEOUT_MS = 180000; // контроллер онлайн, если последняя телеметрия была меньше STALE_TIMEOUT_MS назад
-const CMD_COOLDOWN_MS = 2000; // блокировка повторного клика по кнопке команды
+const STALE_TIMEOUT_MS = 180000;
+const CMD_COOLDOWN_MS = 2000;
 let client = null;
 const pendingCmds = new Set();
 let poolsEditState = null;
 
-// Хранилище состояния по каждому esp_id: { telemetry, lastSeen, packetTime, packetTsMs, packetRetained }
 const fleetState = {};
 
+/**
+ * Экранирует HTML-спецсимволы в строке.
+ * @param {*} str Исходное значение.
+ * @returns {string} Безопасная для HTML строка.
+ */
 function esc(str) {
     return String(str ?? '').replace(/[&<>"']/g, m => ({
         '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
     }[m]));
 }
 
+/**
+ * Выбирает форму слова для числа по правилам русского языка.
+ * @param {number} n Число.
+ * @param {string} one Форма для 1.
+ * @param {string} few Форма для 2–4.
+ * @param {string} many Форма для 5+.
+ * @returns {string} Подходящая форма слова.
+ */
 function plural(n, one, few, many) {
     const n10 = n % 10;
     const n100 = n % 100;
@@ -23,6 +35,11 @@ function plural(n, one, few, many) {
     return many;
 }
 
+/**
+ * Форматирует аптайм в секундах в строку «дни, часы, минуты».
+ * @param {number} sec Аптайм в секундах.
+ * @returns {string} Отформатированная строка.
+ */
 function formatUptime(sec) {
     if (!sec || sec < 0) return '0 минут';
     const d = Math.floor(sec / 86400);
@@ -35,6 +52,11 @@ function formatUptime(sec) {
     return parts.join(' ');
 }
 
+/**
+ * Возвращает время пакета телеметрии для отображения.
+ * @param {Object} state Состояние локации.
+ * @returns {string} Время пакета или «—».
+ */
 function formatPacketTime(state) {
     if (state.packetTsMs > 0) {
         const d = new Date(state.packetTsMs);
@@ -50,6 +72,11 @@ function formatPacketTime(state) {
     return state.packetTime || '—';
 }
 
+/**
+ * Возвращает подробную подсказку о времени пакета телеметрии.
+ * @param {Object} state Состояние локации.
+ * @returns {string} Текст подсказки.
+ */
 function packetTimeTitle(state) {
     const retainedNote = state.packetRetained ? ' (retained-пакет)' : '';
     if (state.packetTsMs > 0) {
@@ -61,12 +88,22 @@ function packetTimeTitle(state) {
     return `Время получения на сайте (в пакете нет ts)${retainedNote}`;
 }
 
+/**
+ * Обновляет бейдж статуса подключения к брокеру.
+ * @param {string} text Текст статуса.
+ * @param {string} badgeClass CSS-классы оформления бейджа.
+ */
 function setStatus(text, badgeClass) {
     const el = document.getElementById('mqtt-status');
     el.textContent = text;
     el.className = `badge ${badgeClass}`;
 }
 
+/**
+ * Отрисовывает или обновляет секцию локации со списком майнеров.
+ * Состояние ESP определяется по свежести последней телеметрии.
+ * @param {string} espId Идентификатор контроллера.
+ */
 function renderLocation(espId) {
     const state = fleetState[espId];
     if (!state || !state.telemetry) return;
@@ -88,7 +125,6 @@ function renderLocation(espId) {
         container.appendChild(section);
     }
 
-    // Контроллер онлайн, если последняя телеметрия была меньше STALE_TIMEOUT_MS назад
     const isStale = Boolean(state.telemetry) && (Date.now() - state.lastSeen) > STALE_TIMEOUT_MS;
     const isEspOnline = Boolean(state.telemetry) && !isStale;
 
@@ -181,7 +217,6 @@ function renderLocation(espId) {
                    ${!isEspOnline ? 'Нет связи с контроллером' : 'Майнер офлайн'} — показаны последние известные данные.
                </div>`
             : '';
-        // При офлайне ESP весь элемент уже приглушён; при офлайне майнера приглушаем только детали
         const detailsDim = (isEspOnline && !m.online) ? 'opacity-75' : '';
 
         const isOpen = openCollapses.has(collapseId) ? 'show' : '';
@@ -226,7 +261,7 @@ function renderLocation(espId) {
                         </div>
                     </div>
                     <div class="d-flex flex-wrap gap-2 pt-2 border-top">
-                        <button class="btn btn-sm btn-outline-warning" ${disableAttr}
+                        <button class="btn btn-sm btn-outline-secondary" ${disableAttr}
                             onclick="sendCmd(this, '${esc(espId)}', '${esc(m.ip)}', 'reboot')">
                             Перезагрузить
                         </button>
@@ -259,6 +294,10 @@ function renderLocation(espId) {
     `;
 }
 
+/**
+ * Генерирует случайный идентификатор команды.
+ * @returns {string} 32 hex-символа.
+ */
 function generateCommandId() {
     if (window.crypto && typeof window.crypto.randomUUID === 'function') {
         return window.crypto.randomUUID().replace(/-/g, '');
@@ -272,6 +311,11 @@ function generateCommandId() {
     return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 }
 
+/**
+ * Показывает всплывающее уведомление (toast).
+ * @param {string} text Текст уведомления.
+ * @param {string} [variant='primary'] Вариант оформления Bootstrap.
+ */
 function showNotice(text, variant = 'primary') {
     let container = document.getElementById('toast-container');
     if (!container) {
@@ -305,6 +349,13 @@ function showNotice(text, variant = 'primary') {
     }
 }
 
+/**
+ * Отправляет retained-команду управления майнером в топик команд ESP.
+ * @param {HTMLElement|null} btn Кнопка, блокируемая на время cooldown.
+ * @param {string} espId Идентификатор контроллера.
+ * @param {string} asicIp IP-адрес майнера.
+ * @param {string} action Имя команды (например, reboot).
+ */
 function sendCmd(btn, espId, asicIp, action) {
     if (!client || !client.connected) {
         showNotice('Нет подключения к брокеру — команда не отправлена.', 'danger');
@@ -338,6 +389,11 @@ function sendCmd(btn, espId, asicIp, action) {
     });
 }
 
+/**
+ * Открывает модальное окно редактирования URL пулов майнера.
+ * @param {string} espId Идентификатор контроллера.
+ * @param {string} ip IP-адрес майнера.
+ */
 function openPoolsModal(espId, ip) {
     const st = fleetState[espId];
     const miner = (st && st.telemetry && Array.isArray(st.telemetry.miners))
@@ -370,6 +426,9 @@ function openPoolsModal(espId, ip) {
     bootstrap.Modal.getOrCreateInstance(document.getElementById('pools-modal')).show();
 }
 
+/**
+ * Формирует и отправляет retained-команду set_pools с изменёнными URL пулов.
+ */
 function savePoolsModal() {
     if (!poolsEditState) return;
     if (!client || !client.connected) {
@@ -427,6 +486,11 @@ document.getElementById('pools-modal').addEventListener('hidden.bs.modal', () =>
     document.getElementById('btn-pools-save').disabled = false;
 });
 
+/**
+ * Подключается к MQTT-брокеру по WebSocket и подписывается на телеметрию.
+ * Для retained-пакетов свежесть считается по ts из payload; без ts данные не считаются свежими.
+ * @param {{host: string, user: string, pass: string}} creds Учётные данные брокера.
+ */
 function connectBroker(creds) {
     const errBox = document.getElementById('auth-error');
     errBox.classList.add('d-none');
@@ -474,8 +538,6 @@ function connectBroker(creds) {
             fleetState[espId].packetTsMs = tsMs;
             fleetState[espId].packetRetained = isRetained;
             fleetState[espId].packetTime = new Date().toLocaleTimeString('ru-RU');
-            // Для retained-пакета свежесть считаем по времени из payload.ts,
-            // а без ts такие данные не считаем свежими (lastSeen = 0)
             fleetState[espId].lastSeen = isRetained ? tsMs : Date.now();
             renderLocation(espId);
         } catch (e) {
@@ -496,7 +558,6 @@ function connectBroker(creds) {
     });
 }
 
-// Фоновая проверка каждые 5 секунд: не устарела ли телеметрия какого-нибудь контроллера
 setInterval(() => {
     Object.keys(fleetState).forEach(espId => {
         const st = fleetState[espId];
@@ -506,6 +567,9 @@ setInterval(() => {
     });
 }, 5000);
 
+/**
+ * Обновляет иконку и подпись кнопки переключения темы.
+ */
 function updateThemeButton() {
     const isDark = document.documentElement.getAttribute('data-bs-theme') !== 'light';
     const btn = document.getElementById('btn-theme');
@@ -516,6 +580,9 @@ function updateThemeButton() {
     btn.setAttribute('aria-label', label);
 }
 
+/**
+ * Переключает светлую и тёмную тему и сохраняет выбор в localStorage.
+ */
 function toggleTheme() {
     const next = document.documentElement.getAttribute('data-bs-theme') === 'light' ? 'dark' : 'light';
     document.documentElement.setAttribute('data-bs-theme', next);
@@ -523,6 +590,9 @@ function toggleTheme() {
     updateThemeButton();
 }
 
+/**
+ * Отключает MQTT-клиент, удаляет сохранённые учётные данные и перезагружает страницу.
+ */
 function logout() {
     if (client) client.end(true);
     localStorage.removeItem(STORAGE_KEY);

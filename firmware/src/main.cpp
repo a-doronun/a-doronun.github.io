@@ -18,17 +18,12 @@ WiFiClientSecure tlsClient;
 PubSubClient mqtt(tlsClient);
 
 unsigned long lastPollMs = 0;
+unsigned long lastWifiLogMs = 0;
 
 bool pollActive = false;
 size_t pollMinerIdx = 0;
 PollStep pollStep = STEP_STATS;
 
-// Команда из сайта: retained JSON в TOPIC_CMD
-// reboot:    { "id": "...", "ip": "192.168.1.45", "cmd": "reboot", "ts": <unix utc sec> }
-// set_pools: { "id": "...", "ip": "...", "cmd": "set_pools",
-//              "pools": [{ "index": 0, "url": "stratum+tcp://..." }],
-//              "reboot": true, "ts": <unix utc sec> }
-// После обработки (успешной, устаревшей или некорректной) retained-сообщение очищается.
 constexpr uint32_t CMD_TTL_S = 120;
 constexpr int64_t CMD_FUTURE_SKEW_S = 60;
 constexpr unsigned long CMD_WAIT_MS = 2000;
@@ -54,6 +49,16 @@ char lastCmdId[CMD_ID_MAX] = "";
 bool cmdMessageSeen = false;
 bool cmdClearRetained = false;
 
+/**
+ * @brief Разбирает и валидирует параметры команды set_pools.
+ *
+ * Проверяет массив pools (1..3 элемента с уникальными index 0..2 и непустыми url)
+ * и обязательный boolean reboot. При ошибке возвращает false.
+ *
+ * @param doc JSON-документ команды.
+ * @param out Структура для сохранения изменений и флага перезагрузки.
+ * @return true если payload корректен.
+ */
 bool parseSetPools(JsonDocument& doc, PendingCommand& out) {
     JsonVariant poolsVar = doc["pools"];
     if (!poolsVar.is<JsonArray>()) {
@@ -74,7 +79,7 @@ bool parseSetPools(JsonDocument& doc, PendingCommand& out) {
         return false;
     }
 
-    bool seen[MAX_POOL_CHANGES] = {false, false, false};
+    bool seen[MAX_POOL_CHANGES] = {};
     for (size_t i = 0; i < count; i++) {
         JsonVariant entryVar = pools[i];
         if (!entryVar.is<JsonObject>()) {
@@ -119,10 +124,25 @@ bool parseSetPools(JsonDocument& doc, PendingCommand& out) {
     return true;
 }
 
+/**
+ * @brief Обрабатывает входящее MQTT-сообщение с командой из TOPIC_CMD.
+ *
+ * Поддерживает retained-команды reboot и set_pools. Проверяет id, ts (не старше
+ * CMD_TTL_S и не из будущего дальше CMD_FUTURE_SKEW_S), ip и поля команды.
+ * Пустое сообщение (очистка retained-слота) игнорируется. При несинхронизированном
+ * времени SNTP команда не выполняется и retained не очищается до следующего цикла.
+ * Сама команда не выполняется здесь: она сохраняется в pendingCmd для
+ * executePendingCommand().
+ *
+ * @param topic Топик сообщения.
+ * @param payload Данные сообщения.
+ * @param length Длина данных.
+ */
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     if (strcmp(topic, TOPIC_CMD) != 0) return;
 
-    // Команда получена — прекращаем ожидание в handlePendingCommand().
+    if (length == 0) return;
+
     cmdMessageSeen = true;
     cmdClearRetained = true;
     pendingCmd.type = PendingCmdType::NONE;
@@ -147,12 +167,9 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
         return;
     }
 
-    // Время ESP ещё не синхронизировано SNTP: не трогаем retained,
-    // повторим проверку на следующем цикле.
     const time_t now = time(nullptr);
     if (now <= 1700000000) {
         Serial.println("Cmd ignored: time not synced (retry next cycle)");
-        cmdMessageSeen = false;
         cmdClearRetained = false;
         return;
     }
@@ -198,6 +215,12 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
     Serial.printf("Cmd ignored: unknown ip %s\n", targetIpStr);
 }
 
+/**
+ * @brief Выполняет ранее принятую команду вне MQTT-callback.
+ *
+ * Для reboot вызывает sendMinerCommand(). Для set_pools применяет изменения
+ * пулов и при успехе и флаге rebootAfter перезагружает майнер с учётом cooldown.
+ */
 void executePendingCommand() {
     if (pendingCmd.type == PendingCmdType::NONE) return;
 
@@ -232,34 +255,54 @@ void executePendingCommand() {
     pendingCmd.type = PendingCmdType::NONE;
 }
 
+/**
+ * @brief Ожидает retained-команду после подключения к брокеру и выполняет её.
+ *
+ * Крутит mqtt.loop() до CMD_WAIT_MS или обрыва соединения. Принятую retained-команду
+ * очищает пустым retained-сообщением до выполнения HTTP-команды, чтобы не затереть
+ * новую команду, пришедшую во время долгого запроса к майнеру, а затем выполняет её.
+ */
 void handlePendingCommand() {
     pendingCmd.type = PendingCmdType::NONE;
     cmdMessageSeen = false;
     cmdClearRetained = false;
 
     const unsigned long start = millis();
-    while (!cmdMessageSeen && (millis() - start < CMD_WAIT_MS)) {
+    while (!cmdMessageSeen && mqtt.connected() && (millis() - start < CMD_WAIT_MS)) {
         mqtt.loop();
         delay(10);
         yield();
     }
 
-    // Выполняем команду уже после выхода из MQTT-callback (вне mqtt.loop()).
-    executePendingCommand();
-
-    if (cmdClearRetained) {
+    if (cmdClearRetained && mqtt.connected()) {
         static const uint8_t empty = 0;
         const bool cleared = mqtt.publish(TOPIC_CMD, &empty, 0, true);
         Serial.printf("Cmd retained cleared: %s\n", cleared ? "OK" : "FAIL");
     }
+
+    executePendingCommand();
 }
 
-bool publishTelemetry() {
+enum class PublishResult : uint8_t {
+    OK = 0,
+    LOCAL_ERROR,
+    TRANSPORT_ERROR
+};
+
+/**
+ * @brief Формирует и публикует retained-телеметрию в TOPIC_TELEMETRY.
+ *
+ * Поле ts добавляется только после успешной SNTP-синхронизации.
+ *
+ * @return PublishResult::OK при успешной публикации; PublishResult::LOCAL_ERROR
+ * при переполнении JSON-документа/буфера или нехватке MQTT-буфера;
+ * PublishResult::TRANSPORT_ERROR при ошибке отправки в MQTT/TLS.
+ */
+PublishResult publishTelemetry() {
     JsonDocument doc;
     doc["esp_id"] = ESP_ID;
     doc["location"] = LOCATION_NAME;
 
-    // Unix-время (UTC, сек) добавляем только после успешной SNTP-синхронизации.
     const time_t now = time(nullptr);
     if (now > 1700000000) {
         doc["ts"] = static_cast<uint32_t>(now);
@@ -297,26 +340,41 @@ bool publishTelemetry() {
 
     if (doc.overflowed()) {
         Serial.println("Telemetry JsonDocument overflow (OOM)!");
-        return false;
+        return PublishResult::LOCAL_ERROR;
     }
 
     static char payload[2560];
     size_t len = serializeJson(doc, payload, sizeof(payload));
-    if (len > 0 && len < sizeof(payload)) {
-        bool ok = mqtt.publish(TOPIC_TELEMETRY, (const uint8_t*)payload, len, true);
-        Serial.printf("Publish telemetry (%u bytes): %s\n", (unsigned)len, ok ? "OK" : "FAIL");
-        return ok;
+    if (len == 0 || len >= sizeof(payload)) {
+        Serial.println("Telemetry JSON overflow!");
+        return PublishResult::LOCAL_ERROR;
     }
-    Serial.println("Telemetry JSON overflow!");
-    return false;
+
+    const size_t mqttPacketLen = MQTT_MAX_HEADER_SIZE + 2 + strlen(TOPIC_TELEMETRY) + len;
+    if (mqttPacketLen > mqtt.getBufferSize()) {
+        Serial.printf("Telemetry MQTT packet too large: %u bytes (buffer %u)\n",
+                      (unsigned)mqttPacketLen, (unsigned)mqtt.getBufferSize());
+        return PublishResult::LOCAL_ERROR;
+    }
+
+    const bool ok = mqtt.publish(TOPIC_TELEMETRY, (const uint8_t*)payload, len, true);
+    Serial.printf("Publish telemetry (%u bytes): %s\n", (unsigned)len, ok ? "OK" : "FAIL");
+    return ok ? PublishResult::OK : PublishResult::TRANSPORT_ERROR;
 }
 
+/**
+ * @brief Подключается к MQTT-брокеру и подписывается на TOPIC_CMD.
+ *
+ * @return true при успешном подключении.
+ */
 bool reconnectMqtt() {
     String clientId = String(ESP_ID) + "_" + String(ESP.getChipId(), HEX);
 
     if (mqtt.connect(clientId.c_str(), MQTT_USER, MQTT_PASS)) {
         Serial.println("MQTT connected");
-        mqtt.subscribe(TOPIC_CMD);
+        if (!mqtt.subscribe(TOPIC_CMD)) {
+            Serial.println("MQTT subscribe TOPIC_CMD failed");
+        }
         return true;
     }
     Serial.printf("MQTT connect failed, rc=%d\n", mqtt.state());
@@ -324,9 +382,16 @@ bool reconnectMqtt() {
     return false;
 }
 
+/**
+ * @brief Инициализирует Serial, Wi-Fi, SNTP и MQTT-клиент.
+ *
+ * Включает авто-переподключение Wi-Fi и увеличивает RX-буфер TLS под длинные
+ * команды set_pools.
+ */
 void setup() {
     Serial.begin(115200);
     WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
     WiFi.hostname(ESP_ID);
     WiFi.begin(WIFI_SSID, WIFI_PASS);
 
@@ -338,7 +403,7 @@ void setup() {
 
     configTime(0, 0, "pool.ntp.org", "time.google.com");
 
-    tlsClient.setBufferSizes(512, 2560);
+    tlsClient.setBufferSizes(1024, 2560);
     tlsClient.setInsecure();
 
     mqtt.setServer(MQTT_HOST, MQTT_PORT);
@@ -348,7 +413,27 @@ void setup() {
     mqtt.setSocketTimeout(30);
 }
 
+/**
+ * @brief Основной цикл: опрос майнеров, публикация телеметрии и команды.
+ *
+ * При отсутствии Wi-Fi сбрасывает текущий цикл опроса и ждёт восстановления
+ * соединения, не накапливая ложные ошибки майнеров.
+ */
 void loop() {
+    if (WiFi.status() != WL_CONNECTED) {
+        pollActive = false;
+        pollMinerIdx = 0;
+        pollStep = STEP_STATS;
+        unsigned long now = millis();
+        if (lastWifiLogMs == 0 || now - lastWifiLogMs >= 5000) {
+            lastWifiLogMs = now;
+            Serial.println("Wi-Fi disconnected, waiting for reconnect...");
+        }
+        delay(100);
+        yield();
+        return;
+    }
+
     unsigned long now = millis();
     if (!pollActive) {
         if (lastPollMs == 0 || now - lastPollMs >= POLL_INTERVAL_MS) {
@@ -363,12 +448,13 @@ void loop() {
             pollStep = STEP_STATS;
             if (pollMinerIdx >= MINER_COUNT) {
                 pollActive = false;
-                // Подключаемся непосредственно перед публикацией, а не заранее.
                 if (reconnectMqtt()) {
-                    const bool ok = publishTelemetry();
-                    handlePendingCommand();
-                    if (ok) {
-                        mqtt.disconnect(); // штатный DISCONNECT: LWT не срабатывает
+                    const PublishResult publishResult = publishTelemetry();
+                    if (publishResult != PublishResult::TRANSPORT_ERROR) {
+                        handlePendingCommand();
+                        if (mqtt.connected()) {
+                            mqtt.disconnect();
+                        }
                     }
                     tlsClient.stop();
                 }

@@ -3,12 +3,51 @@
 #include <ESP8266WiFi.h>
 #include <ArduinoJson.h>
 #include <Hash.h>
+#include <strings.h>
 
 static constexpr uint16_t HTTP_TIMEOUT_MS = 1000;
 static constexpr uint16_t REBOOT_TIMEOUT_MS = 5000;
 static constexpr uint16_t SET_CONF_TIMEOUT_MS = 5000;
 static constexpr unsigned long MAX_BACKOFF_MS = 120000UL;
+static constexpr size_t MAX_HTTP_BODY_BYTES = 8192;
 
+/**
+ * @brief Проверяет, начинается ли строка с указанного префикса без учёта регистра.
+ *
+ * @param str Проверяемая строка.
+ * @param prefix Префикс.
+ * @return true если строка начинается с префикса.
+ */
+static bool startsWithIgnoreCase(const String& str, const char* prefix) {
+    const size_t prefixLen = strlen(prefix);
+    if (str.length() < prefixLen) return false;
+    return strncasecmp(str.c_str(), prefix, prefixLen) == 0;
+}
+
+/**
+ * @brief Проверяет, содержит ли строка подстроку без учёта регистра.
+ *
+ * @param haystack Проверяемая строка.
+ * @param needle Искомая подстрока.
+ * @return true если подстрока найдена.
+ */
+static bool containsIgnoreCase(const String& haystack, const char* needle) {
+    const size_t needleLen = strlen(needle);
+    if (needleLen == 0) return true;
+    if (haystack.length() < needleLen) return false;
+    const char* h = haystack.c_str();
+    const size_t maxPos = haystack.length() - needleLen;
+    for (size_t i = 0; i <= maxPos; i++) {
+        if (strncasecmp(h + i, needle, needleLen) == 0) return true;
+    }
+    return false;
+}
+
+/**
+ * @brief Очищает данные хэш-плат майнера.
+ *
+ * @param miner Состояние майнера.
+ */
 static void clearBoards(MinerInfo& miner) {
     miner.boardCount = 0;
     for (auto& board : miner.boards) {
@@ -16,6 +55,11 @@ static void clearBoards(MinerInfo& miner) {
     }
 }
 
+/**
+ * @brief Сбрасывает данные пулов, воркера и флаг poolAlert.
+ *
+ * @param miner Состояние майнера.
+ */
 static void resetPools(MinerInfo& miner) {
     miner.poolCount = 0;
     miner.poolAlert = false;
@@ -25,6 +69,11 @@ static void resetPools(MinerInfo& miner) {
     }
 }
 
+/**
+ * @brief Сбрасывает кэш Digest-авторизации.
+ *
+ * @param cache Кэш Digest-параметров.
+ */
 static void invalidateDigest(DigestCache& cache) {
     cache.valid = false;
     cache.realm[0] = '\0';
@@ -33,13 +82,21 @@ static void invalidateDigest(DigestCache& cache) {
     cache.nc = 1;
 }
 
-// При сбое stats.cgi помечаем майнер офлайн, но сохраняем последний успешный
-// снимок телеметрии (hashrate, платы, пулы, worker, warning) для диагностики.
+/**
+ * @brief Помечает майнер офлайн, сохраняя последний успешный снимок телеметрии.
+ *
+ * @param miner Состояние майнера.
+ */
 static void markOffline(MinerInfo& miner) {
     miner.online = false;
     invalidateDigest(miner.digest);
 }
 
+/**
+ * @brief Увеличивает счётчик ошибок и рассчитывает backoff до следующего опроса.
+ *
+ * @param miner Состояние майнера.
+ */
 static void recordFailure(MinerInfo& miner) {
     if (miner.failCount < 3) {
         miner.failCount++;
@@ -49,6 +106,12 @@ static void recordFailure(MinerInfo& miner) {
     miner.lastFailMs = millis();
 }
 
+/**
+ * @brief Возвращает MD5-хэш строки в hex-виде.
+ *
+ * @param text Исходная строка.
+ * @return MD5-хэш в виде 32 hex-символов.
+ */
 static String md5Hex(const String& text) {
     MD5Builder md5;
     md5.begin();
@@ -57,6 +120,13 @@ static String md5Hex(const String& text) {
     return md5.toString();
 }
 
+/**
+ * @brief Извлекает значение параметра key из заголовка WWW-Authenticate.
+ *
+ * @param header Значение заголовка.
+ * @param key Имя параметра (realm, nonce, qop).
+ * @return Значение параметра или пустая строка.
+ */
 static String getDigestParam(const String& header, const String& key) {
     String pattern = key + "=\"";
     int start = header.indexOf(pattern);
@@ -66,6 +136,12 @@ static String getDigestParam(const String& header, const String& key) {
     return (end == -1) ? "" : header.substring(start, end);
 }
 
+/**
+ * @brief Выбирает поддерживаемый qop из списка значений через запятую.
+ *
+ * @param qop Строка qop из WWW-Authenticate.
+ * @return "auth", если он поддерживается, иначе исходная строка.
+ */
 static String pickAuthQop(const String& qop) {
     int start = 0;
     while (start < (int)qop.length()) {
@@ -79,9 +155,30 @@ static String pickAuthQop(const String& qop) {
     return qop;
 }
 
-static String buildDigestHeader(const char* method, const char* uri, DigestCache& cache) {
+/**
+ * @brief Формирует заголовок Authorization для HTTP Digest.
+ *
+ * Использует qop=auth, qop=auth-int (с MD5-хэшем тела запроса) или RFC 2069,
+ * если сервер не прислал qop.
+ *
+ * @param method HTTP-метод (GET или POST).
+ * @param uri Запрашиваемый URI.
+ * @param requestBody Тело запроса для qop=auth-int или nullptr.
+ * @param cache Кэш Digest-параметров; увеличивает nc при использовании qop.
+ * @return Значение заголовка Authorization.
+ */
+static String buildDigestHeader(const char* method, const char* uri,
+                                const String* requestBody, DigestCache& cache) {
     String ha1 = md5Hex(String(MINER_USER) + ":" + String(cache.realm) + ":" + String(MINER_PASS));
-    String ha2 = md5Hex(String(method) + ":" + String(uri));
+    String ha2;
+    if (strcmp(cache.qop, "auth-int") == 0) {
+        const String entityHash = (requestBody && !requestBody->isEmpty())
+                                      ? md5Hex(*requestBody)
+                                      : String("d41d8cd98f00b204e9800998ecf8427e");
+        ha2 = md5Hex(String(method) + ":" + String(uri) + ":" + entityHash);
+    } else {
+        ha2 = md5Hex(String(method) + ":" + String(uri));
+    }
 
     if (cache.qop[0] != '\0') {
         char cnonce[17];
@@ -98,13 +195,27 @@ static String buildDigestHeader(const char* method, const char* uri, DigestCache
                ", nc=" + String(ncHex) + ", cnonce=\"" + String(cnonce) + "\"";
     }
 
-    // Фоллбек на RFC 2069, если сервер не прислал qop
     String resp = md5Hex(ha1 + ":" + String(cache.nonce) + ":" + ha2);
     return "Digest username=\"" MINER_USER "\", realm=\"" + String(cache.realm) +
            "\", nonce=\"" + String(cache.nonce) + "\", uri=\"" + String(uri) +
            "\", response=\"" + resp + "\"";
 }
 
+/**
+ * @brief Отправляет HTTP-запрос к веб-интерфейсу майнера.
+ *
+ * Тело POST дозаписывается в сокет частями с контролем таймаута. При ошибке
+ * подключения или записи разрывает соединение.
+ *
+ * @param client Сетевой клиент.
+ * @param ip IP-адрес майнера.
+ * @param method HTTP-метод.
+ * @param uri Запрашиваемый URI.
+ * @param authHeader Заголовок Authorization или nullptr.
+ * @param jsonBody Тело JSON для POST или nullptr для GET.
+ * @param timeoutMs Таймаут сокета.
+ * @return false если не удалось подключиться или отправить тело.
+ */
 static bool sendHttpRequest(WiFiClient& client, IPAddress ip, const char* method, const char* uri,
                             const String* authHeader, const String* jsonBody, uint16_t timeoutMs) {
     client.setTimeout(timeoutMs);
@@ -119,20 +230,216 @@ static bool sendHttpRequest(WiFiClient& client, IPAddress ip, const char* method
                       (unsigned)jsonBody->length());
     }
     client.print("Connection: close\r\n\r\n");
+
     if (jsonBody && jsonBody->length() > 0) {
-        client.write(reinterpret_cast<const uint8_t*>(jsonBody->c_str()), jsonBody->length());
+        const size_t total = jsonBody->length();
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(jsonBody->c_str());
+        size_t sent = 0;
+        const unsigned long writeStart = millis();
+        while (sent < total) {
+            const size_t n = client.write(ptr + sent, total - sent);
+            if (n > 0) {
+                sent += n;
+            } else {
+                if (!client.connected() || (millis() - writeStart >= timeoutMs)) {
+                    client.stop();
+                    return false;
+                }
+                delay(1);
+            }
+            yield();
+        }
     }
     return true;
 }
 
+/**
+ * @brief Читает HTTP-тело без chunked-кодировки.
+ *
+ * При наличии Content-Length читает ровно указанное число байт, иначе — до
+ * закрытия соединения. Контролирует таймаут простоя, лимит MAX_HTTP_BODY_BYTES
+ * и обнаруживает обрыв тела.
+ *
+ * @param client Сетевой клиент.
+ * @param contentLength Значение Content-Length или отрицательное, если заголовок отсутствует.
+ * @param outBody Тело ответа.
+ * @param timeoutMs Таймаут простоя при чтении.
+ * @return true если тело прочитано успешно.
+ */
+static bool readPlainBody(WiFiClient& client, int32_t contentLength, String& outBody, uint16_t timeoutMs) {
+    outBody = "";
+    if (contentLength == 0) return true;
+    if (contentLength > static_cast<int32_t>(MAX_HTTP_BODY_BYTES)) {
+        Serial.printf("HTTP body too large: %ld\n", (long)contentLength);
+        return false;
+    }
+
+    outBody.reserve((contentLength > 0) ? static_cast<size_t>(contentLength) : 1024);
+
+    char buf[256];
+    unsigned long lastDataMs = millis();
+
+    while (true) {
+        int avail = client.available();
+        if (avail > 0) {
+            size_t toRead = static_cast<size_t>(avail);
+            if (toRead > sizeof(buf) - 1) toRead = sizeof(buf) - 1;
+            if (contentLength > 0) {
+                const size_t remaining = static_cast<size_t>(contentLength) - outBody.length();
+                if (toRead > remaining) toRead = remaining;
+            }
+            if (outBody.length() + toRead > MAX_HTTP_BODY_BYTES) {
+                Serial.println("HTTP body exceeded limit");
+                return false;
+            }
+
+            const int readNow = client.read(reinterpret_cast<uint8_t*>(buf), toRead);
+            if (readNow > 0) {
+                buf[readNow] = '\0';
+                if (!outBody.concat(buf)) {
+                    Serial.println("HTTP body OOM");
+                    return false;
+                }
+                lastDataMs = millis();
+                if (contentLength > 0 && outBody.length() >= static_cast<size_t>(contentLength)) {
+                    return true;
+                }
+            }
+        } else {
+            if (!client.connected()) {
+                if (client.available() > 0) continue;
+                if (contentLength > 0 && outBody.length() < static_cast<size_t>(contentLength)) {
+                    Serial.printf("HTTP truncated body: %u/%ld\n",
+                                  (unsigned)outBody.length(), (long)contentLength);
+                    return false;
+                }
+                return true;
+            }
+            if (millis() - lastDataMs >= timeoutMs) {
+                Serial.println("HTTP body read timeout");
+                return false;
+            }
+            delay(1);
+        }
+        yield();
+    }
+}
+
+/**
+ * @brief Читает HTTP-тело в chunked-кодировке.
+ *
+ * Отбрасывает chunk-extensions, ограничивает суммарный размер
+ * MAX_HTTP_BODY_BYTES, контролирует таймаут простоя и проверяет полное
+ * дочитывание каждого чанка.
+ *
+ * @param client Сетевой клиент.
+ * @param outBody Тело ответа.
+ * @param timeoutMs Таймаут простоя при чтении.
+ * @return true если тело прочитано успешно.
+ */
+static bool readChunkedBody(WiFiClient& client, String& outBody, uint16_t timeoutMs) {
+    outBody = "";
+    outBody.reserve(2048);
+
+    uint8_t emptyLines = 0;
+    while (true) {
+        String sizeLine = client.readStringUntil('\n');
+        if (sizeLine.isEmpty()) {
+            Serial.println("HTTP chunked timeout/EOF on size line");
+            return false;
+        }
+        sizeLine.trim();
+        if (sizeLine.isEmpty()) {
+            if (++emptyLines > 2) return false;
+            continue;
+        }
+        emptyLines = 0;
+
+        const int semi = sizeLine.indexOf(';');
+        if (semi != -1) {
+            sizeLine.remove(semi);
+            sizeLine.trim();
+        }
+
+        char* endPtr = nullptr;
+        const unsigned long chunkLen = strtoul(sizeLine.c_str(), &endPtr, 16);
+        if (endPtr == sizeLine.c_str() || *endPtr != '\0') {
+            Serial.printf("HTTP invalid chunk size: '%s'\n", sizeLine.c_str());
+            return false;
+        }
+
+        if (chunkLen == 0) {
+            return true;
+        }
+
+        if (chunkLen > MAX_HTTP_BODY_BYTES || outBody.length() + chunkLen > MAX_HTTP_BODY_BYTES) {
+            Serial.println("HTTP chunked body exceeded limit");
+            return false;
+        }
+
+        char buf[256];
+        size_t remaining = static_cast<size_t>(chunkLen);
+        unsigned long lastDataMs = millis();
+
+        while (remaining > 0) {
+            int avail = client.available();
+            if (avail > 0) {
+                size_t toRead = static_cast<size_t>(avail);
+                if (toRead > sizeof(buf) - 1) toRead = sizeof(buf) - 1;
+                if (toRead > remaining) toRead = remaining;
+
+                const int readNow = client.read(reinterpret_cast<uint8_t*>(buf), toRead);
+                if (readNow > 0) {
+                    buf[readNow] = '\0';
+                    if (!outBody.concat(buf)) {
+                        Serial.println("HTTP chunked body OOM");
+                        return false;
+                    }
+                    remaining -= static_cast<size_t>(readNow);
+                    lastDataMs = millis();
+                }
+            } else {
+                if (!client.connected()) {
+                    if (client.available() > 0) continue;
+                    Serial.printf("HTTP chunked truncated (%u bytes left)\n", (unsigned)remaining);
+                    return false;
+                }
+                if (millis() - lastDataMs >= timeoutMs) {
+                    Serial.println("HTTP chunked read timeout");
+                    return false;
+                }
+                delay(1);
+            }
+            yield();
+        }
+
+        client.readStringUntil('\n');
+    }
+}
+
+/**
+ * @brief Выполняет HTTP-запрос с Digest-авторизацией.
+ *
+ * При наличии кэшированного nonce отправляет Authorization сразу. При ответе 401
+ * обновляет Digest-параметры и повторяет запрос с тем же телом. Заголовки
+ * разбираются без учёта регистра; тело читается с контролем Content-Length,
+ * chunked-кодировки, таймаута и лимита MAX_HTTP_BODY_BYTES.
+ *
+ * @param miner Состояние майнера (используется и обновляется Digest-кэш).
+ * @param method HTTP-метод.
+ * @param uri Запрашиваемый URI.
+ * @param requestBody Тело запроса или nullptr.
+ * @param outBody Тело ответа.
+ * @param timeoutMs Таймаут сокета.
+ * @return true если получен HTTP 200 и тело прочитано успешно.
+ */
 static bool httpDigestRequest(MinerInfo& miner, const char* method, const char* uri,
                               const String* requestBody, String& outBody, uint16_t timeoutMs) {
     WiFiClient client;
     String auth;
 
-    // 1. Если есть кэшированный nonce — шлём Authorization сразу с первого запроса
     if (miner.digest.valid) {
-        auth = buildDigestHeader(method, uri, miner.digest);
+        auth = buildDigestHeader(method, uri, requestBody, miner.digest);
         if (!sendHttpRequest(client, miner.ip, method, uri, &auth, requestBody, timeoutMs)) {
             return false;
         }
@@ -144,13 +451,12 @@ static bool httpDigestRequest(MinerInfo& miner, const char* method, const char* 
 
     String statusLine = client.readStringUntil('\n');
 
-    // 2. Если получили 401 (первый запрос или устаревший nonce) — обновляем кэш и повторяем
     if (statusLine.startsWith("HTTP/1.1 401") || statusLine.startsWith("HTTP/1.0 401")) {
         String wwwAuth = "";
         while (client.connected() || client.available()) {
             String line = client.readStringUntil('\n');
             if (line == "\r" || line.length() == 0) break;
-            if (line.startsWith("WWW-Authenticate:")) {
+            if (startsWithIgnoreCase(line, "WWW-Authenticate:")) {
                 wwwAuth = line.substring(17);
                 wwwAuth.trim();
             }
@@ -165,7 +471,6 @@ static bool httpDigestRequest(MinerInfo& miner, const char* method, const char* 
             return false;
         }
 
-        // Если сервер прислал несколько вариантов qop (например "auth,auth-int"), берём "auth"
         qop = pickAuthQop(qop);
 
         strlcpy(miner.digest.realm, realm.c_str(), sizeof(miner.digest.realm));
@@ -174,7 +479,7 @@ static bool httpDigestRequest(MinerInfo& miner, const char* method, const char* 
         miner.digest.nc = 1;
         miner.digest.valid = true;
 
-        auth = buildDigestHeader(method, uri, miner.digest);
+        auth = buildDigestHeader(method, uri, requestBody, miner.digest);
         if (!sendHttpRequest(client, miner.ip, method, uri, &auth, requestBody, timeoutMs)) {
             return false;
         }
@@ -190,49 +495,70 @@ static bool httpDigestRequest(MinerInfo& miner, const char* method, const char* 
     }
 
     bool isChunked = false;
+    int32_t contentLength = -1;
     while (client.connected() || client.available()) {
         String line = client.readStringUntil('\n');
         if (line == "\r" || line.length() == 0) break;
-        if (line.indexOf("Transfer-Encoding: chunked") != -1) isChunked = true;
-    }
-
-    outBody = "";
-    if (!isChunked) {
-        outBody = client.readString();
-    } else {
-        while (client.connected() || client.available()) {
-            String sizeLine = client.readStringUntil('\n');
-            sizeLine.trim();
-            if (sizeLine.isEmpty()) continue;
-            uint32_t chunkLen = strtoul(sizeLine.c_str(), nullptr, 16);
-            if (chunkLen == 0) break;
-
-            char buf[129];
-            uint32_t remaining = chunkLen;
-            while (remaining > 0) {
-                size_t toRead = min((uint32_t)sizeof(buf) - 1, remaining);
-                size_t readNow = client.readBytes(buf, toRead);
-                if (readNow == 0) break;
-                buf[readNow] = '\0';
-                outBody += buf;
-                remaining -= readNow;
+        if (startsWithIgnoreCase(line, "Transfer-Encoding:") && containsIgnoreCase(line, "chunked")) {
+            isChunked = true;
+        } else if (startsWithIgnoreCase(line, "Content-Length:")) {
+            String val = line.substring(15);
+            val.trim();
+            char* endPtr = nullptr;
+            const long parsed = strtol(val.c_str(), &endPtr, 10);
+            if (endPtr != val.c_str() && *endPtr == '\0' && parsed >= 0) {
+                contentLength = static_cast<int32_t>(parsed);
             }
-            client.readStringUntil('\n');
         }
     }
+
+    const bool bodyOk = isChunked
+                            ? readChunkedBody(client, outBody, timeoutMs)
+                            : readPlainBody(client, contentLength, outBody, timeoutMs);
     client.stop();
-    return true;
+    if (!bodyOk) {
+        outBody = "";
+    }
+    return bodyOk;
 }
 
+/**
+ * @brief Выполняет GET-запрос с Digest-авторизацией.
+ *
+ * @param miner Состояние майнера.
+ * @param uri Запрашиваемый URI.
+ * @param outBody Тело ответа.
+ * @param timeoutMs Таймаут сокета.
+ * @return true если получен HTTP 200.
+ */
 static bool httpGetDigest(MinerInfo& miner, const char* uri, String& outBody, uint16_t timeoutMs = HTTP_TIMEOUT_MS) {
     return httpDigestRequest(miner, "GET", uri, nullptr, outBody, timeoutMs);
 }
 
+/**
+ * @brief Выполняет POST-запрос с JSON-телом и Digest-авторизацией.
+ *
+ * @param miner Состояние майнера.
+ * @param uri Запрашиваемый URI.
+ * @param body JSON-тело запроса.
+ * @param outBody Тело ответа.
+ * @param timeoutMs Таймаут сокета.
+ * @return true если получен HTTP 200.
+ */
 static bool httpPostJsonDigest(MinerInfo& miner, const char* uri, const String& body,
                                String& outBody, uint16_t timeoutMs = HTTP_TIMEOUT_MS) {
     return httpDigestRequest(miner, "POST", uri, &body, outBody, timeoutMs);
 }
 
+/**
+ * @brief Опрашивает stats.cgi и обновляет хешрейт, аптайм и платы майнера.
+ *
+ * При ошибке помечает майнер офлайн и записывает сбой в backoff.
+ * Количество плат ограничивается MAX_BOARDS и размером массива chain.
+ *
+ * @param miner Состояние майнера.
+ * @return true при успешном опросе.
+ */
 static bool pollStats(MinerInfo& miner) {
     String body;
     if (!httpGetDigest(miner, "/cgi-bin/stats.cgi", body)) {
@@ -262,8 +588,14 @@ static bool pollStats(MinerInfo& miner) {
     miner.backoffMs = 0;
     miner.uptime = stats["elapsed"] | 0;
     clearBoards(miner);
-    miner.boardCount = min((int)(stats["chain_num"] | 0), 4);
+
     JsonArray chains = stats["chain"];
+    int rawChainNum = stats["chain_num"] | 0;
+    if (rawChainNum < 0) rawChainNum = 0;
+    size_t boardCount = static_cast<size_t>(rawChainNum);
+    if (boardCount > MAX_BOARDS) boardCount = MAX_BOARDS;
+    if (boardCount > chains.size()) boardCount = chains.size();
+    miner.boardCount = static_cast<uint8_t>(boardCount);
 
     if (strcmp(miner.model, DG1) == 0) {
         miner.hashrate = 0.0f;
@@ -284,9 +616,15 @@ static bool pollStats(MinerInfo& miner) {
     return true;
 }
 
+/**
+ * @brief Опрашивает pools.cgi и обновляет пулы, воркера и poolAlert.
+ *
+ * При ошибке сохраняет последний успешный снимок пулов.
+ *
+ * @param miner Состояние майнера.
+ */
 static void pollPools(MinerInfo& miner) {
     String body;
-    // При ошибке оставляем последний успешный снимок пулов, а не затираем его.
     if (!httpGetDigest(miner, "/cgi-bin/pools.cgi", body)) {
         return;
     }
@@ -306,7 +644,8 @@ static void pollPools(MinerInfo& miner) {
 
     JsonArray pools = doc["POOLS"];
     resetPools(miner);
-    miner.poolCount = min((int)pools.size(), 3);
+    const size_t maxPools = sizeof(miner.pools) / sizeof(miner.pools[0]);
+    miner.poolCount = static_cast<uint8_t>(min(pools.size(), maxPools));
 
     for (uint8_t i = 0; i < miner.poolCount; i++) {
         JsonObject p = pools[i];
@@ -329,9 +668,15 @@ static void pollPools(MinerInfo& miner) {
     }
 }
 
+/**
+ * @brief Опрашивает warning.cgi и обновляет предупреждение майнера.
+ *
+ * При ошибке сохраняет последнее известное предупреждение.
+ *
+ * @param miner Состояние майнера.
+ */
 static void pollWarning(MinerInfo& miner) {
     String body;
-    // При ошибке оставляем последнее известное предупреждение.
     if (!httpGetDigest(miner, "/cgi-bin/warning.cgi", body)) return;
 
     JsonDocument filter;
@@ -383,16 +728,17 @@ bool pollMinerStep(MinerInfo& miner, PollStep& step) {
 }
 
 bool sendMinerCommand(MinerInfo& miner, const char* action) {
-    if (millis() - miner.lastRebootMs < 180000UL && miner.lastRebootMs != 0) {
+    if (miner.lastRebootMs != 0 && (millis() - miner.lastRebootMs < 180000UL)) {
         Serial.println("Command ignored: cooldown active");
         return false;
     }
 
     String dummy;
     if (strcmp(action, "reboot") == 0) {
-        miner.lastRebootMs = millis();
-        bool ok = httpGetDigest(miner, "/cgi-bin/reboot.cgi", dummy, REBOOT_TIMEOUT_MS);
+        const bool ok = httpGetDigest(miner, "/cgi-bin/reboot.cgi", dummy, REBOOT_TIMEOUT_MS);
         if (ok) {
+            miner.lastRebootMs = millis();
+            if (miner.lastRebootMs == 0) miner.lastRebootMs = 1;
             invalidateDigest(miner.digest);
         }
         return ok;
@@ -427,7 +773,6 @@ bool applyPoolChanges(MinerInfo& miner, const PoolChange* changes, uint8_t count
     JsonArray pools = poolsVar.as<JsonArray>();
     const size_t poolCount = pools.size();
 
-    // Сначала проверяем все индексы, чтобы не применить частичный набор.
     for (uint8_t c = 0; c < count; c++) {
         const uint8_t idx = changes[c].index;
         if (idx >= poolCount || !pools[idx].is<JsonObject>()) {
@@ -437,14 +782,30 @@ bool applyPoolChanges(MinerInfo& miner, const PoolChange* changes, uint8_t count
         }
     }
 
-    // Меняем только url, сохраняя user/pass и все остальные поля конфига.
     for (uint8_t c = 0; c < count; c++) {
         pools[changes[c].index]["url"] = changes[c].url;
     }
+    if (doc.overflowed()) {
+        Serial.println("Set pools: JsonDocument overflow (OOM)");
+        return false;
+    }
+
+    const size_t expectedLen = measureJson(doc);
+    if (expectedLen == 0) {
+        Serial.println("Set pools: empty serialized config");
+        return false;
+    }
 
     String requestBody;
-    requestBody.reserve(measureJson(doc));
-    serializeJson(doc, requestBody);
+    if (!requestBody.reserve(expectedLen)) {
+        Serial.println("Set pools: requestBody OOM");
+        return false;
+    }
+    const size_t written = serializeJson(doc, requestBody);
+    if (written != expectedLen || requestBody.isEmpty()) {
+        Serial.println("Set pools: serialize failed");
+        return false;
+    }
 
     String response;
     if (!httpPostJsonDigest(miner, "/cgi-bin/set_miner_conf.cgi", requestBody, response, SET_CONF_TIMEOUT_MS)) {
